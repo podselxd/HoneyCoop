@@ -31,6 +31,8 @@ namespace
         bool clientDestroyExtra = true;
         bool autoSync = false;
         int varInstancesPerTick = 4;
+        bool cursorNeedsFocus = true;
+        double cursorDrawOffset = 0;
         int globalDsPerTick = 8;
         int globalsPerTick = 1500;
         int globalsIntervalMs = 100;
@@ -100,9 +102,10 @@ namespace
 
     void LoadConfig()
     {
-        g_cfg.instanceParents = { "obj_npcParent", "obj_buildObjectsParent", "obj_buildConstructionParent",
-            "obj_buildRoomsParent", "obj_buildDecorParent", "obj_buildOrnamentsParent", "obj_buildCarpetsParent",
-            "obj_buildOutdoorParent", "obj_buildDoorsParent", "obj_buildWallDecorParent", "obj_decorFurnitureParent" };
+        // Every character (cultists, leader, visitors, special characters, corpses) descends from
+        // obj_allNpcParent; everything placed in the world (furniture, beds, doors, decor, lights) from
+        // obj_roomCollisionParent. (The obj_build*Parent objects are build-menu buttons, not placed things.)
+        g_cfg.instanceParents = { "obj_allNpcParent", "obj_roomCollisionParent" };
         g_cfg.globalExclude = { "cam", "view", "mouse", "zoom", "gui", "menu", "hover", "select", "click",
             "button", "scroll", "drag", "key_", "gamespeed", "save", "load", "tooltip", "cursor", "window",
             "screen", "display", "fullscreen", "volume", "music", "sound", "audio", "language", "setting", "version" };
@@ -127,6 +130,8 @@ namespace
             else if (k == "client_destroy_extra") g_cfg.clientDestroyExtra = atoi(v.c_str()) != 0;
             else if (k == "auto_sync") g_cfg.autoSync = atoi(v.c_str()) != 0;
             else if (k == "var_instances_per_tick") g_cfg.varInstancesPerTick = std::max(1, atoi(v.c_str()));
+            else if (k == "cursor_needs_focus") g_cfg.cursorNeedsFocus = atoi(v.c_str()) != 0;
+            else if (k == "cursor_draw_offset") g_cfg.cursorDrawOffset = atof(v.c_str());
             else if (k == "global_ds_per_tick") g_cfg.globalDsPerTick = std::max(1, atoi(v.c_str()));
             else if (k == "globals_per_tick") g_cfg.globalsPerTick = std::max(1, atoi(v.c_str()));
             else if (k == "globals_interval_ms") g_cfg.globalsIntervalMs = std::max(10, atoi(v.c_str()));
@@ -422,6 +427,21 @@ namespace
             if (n.compare(0, strlen(p), p) == 0)
                 return true;
         return false;
+    }
+
+    // Globals the game's simulation controllers (obj_timer, cont_* Step/Alarm events) maintain — taken from
+    // the bytecode (data\engine_globals.txt). The client's own copy of those controllers keeps running and
+    // recomputes them from its partial view (e.g. "no lectern, sermon cost 99999"): never report them.
+    std::unordered_set<std::string> g_presetEngine;
+
+    void LoadEngineGlobals()
+    {
+        std::ifstream f(g_dir + "engine_globals.txt");
+        std::string line;
+        while (std::getline(f, line))
+            if (!(line = Trim(line)).empty())
+                g_presetEngine.insert(line);
+        Log("engine globals (never reported by the client): %zu\n", g_presetEngine.size());
     }
 
     void LoadGlobalNames()
@@ -881,6 +901,8 @@ namespace
     // names seen changing with nobody acting (the client's own engine) — those are never reported.
     std::unordered_map<int32_t, std::unordered_map<std::string, std::string>> g_clientVarKnown;
     std::unordered_set<std::string> g_engineVarNames;
+    std::unordered_set<int32_t> g_npcLocals; // our ids of mapped characters
+    DWORD g_syncStartedAt = 0;
     void RememberClientVars(int32_t local, const std::vector<VarEntry>& es);
 
     // Client: create the mirror of a host instance with all its variables set before any of its events run.
@@ -977,10 +999,19 @@ namespace
     {
         if (list.empty())
             return;
-        int n = std::min<int>(g_cfg.varInstancesPerTick, (int)list.size());
-        for (int k = 0; k < n; k++)
+        // Characters change all the time, furniture rarely: check `varInstancesPerTick` characters and one
+        // placed object per tick, each list round robin.
+        std::vector<int32_t> npcs, things;
+        for (auto& s : list)
+            (s.buildable ? things : npcs).push_back(s.id);
+        static size_t thingCursor = 0;
+        std::vector<int32_t> batch;
+        for (int k = 0; k < g_cfg.varInstancesPerTick && !npcs.empty() && k < (int)npcs.size(); k++)
+            batch.push_back(npcs[g_varCursor++ % npcs.size()]);
+        if (!things.empty())
+            batch.push_back(things[thingCursor++ % things.size()]);
+        for (int32_t id : batch)
         {
-            int32_t id = list[g_varCursor++ % list.size()].id;
             auto& cache = g_varCache[id];
             std::vector<VarEntry> changed;
             for (auto& e : DumpVars(id))
@@ -1145,8 +1176,14 @@ namespace
         g_scan.active = true;
         g_scan.gw.u32(0);
         g_scan.dw.u32(0);
+        // Player actions on things show up in globals / global grids and new instances; per-instance
+        // variables are only compared for characters (comparing ~2000 objects per click would be far too slow),
+        // and only once the first seconds of background learning have sorted out their animation/AI variables.
+        if (GetTickCount() - g_syncStartedAt < 20000)
+            return;
         for (auto& m : g_hostToLocal)
-            g_scan.insts.push_back(m);
+            if (g_npcLocals.count(m.second))
+                g_scan.insts.push_back(m);
     }
 
     void ClientStepActionScan()
@@ -1271,9 +1308,7 @@ namespace
         static size_t cursor = 0;
         if (cursor >= order.size())
         {
-            order.clear();
-            for (auto& m : g_hostToLocal)
-                order.push_back(m.second);
+            order.assign(g_npcLocals.begin(), g_npcLocals.end());
             cursor = 0;
         }
         if (cursor < order.size())
@@ -1347,63 +1382,116 @@ namespace
     }
 
     // ---------------------------------------------------------------- instance sync
+    //
+    // Host -> client, three streams:
+    //   MSG_INSTANCES  only instances whose position/sprite changed (static furniture costs nothing),
+    //   MSG_INST_IDS   every 2 s, the full list of synced ids (removals, recovery of lost copies),
+    //   MSG_INST_VARS  variable diffs, characters checked far more often than furniture.
+
+    std::unordered_map<int32_t, InstState> g_instSent; // host: last state sent per instance
+    DWORD g_lastIdsSent = 0;
+
+    bool SameState(const InstState& a, const InstState& b)
+    {
+        return a.obj == b.obj && a.x == b.x && a.y == b.y && a.sprite == b.sprite && a.image == b.image &&
+            a.xscale == b.xscale && a.depth == b.depth;
+    }
 
     void SendInstances()
     {
         std::vector<InstState> list = CollectInstances();
         net::Writer w;
-        w.u32((uint32_t)list.size());
+        w.u32(0);
+        uint32_t count = 0;
         for (auto& s : list)
         {
+            auto it = g_instSent.find(s.id);
+            if (it != g_instSent.end() && SameState(it->second, s))
+                continue;
+            g_instSent[s.id] = s;
             w.i32(s.id); w.i32(s.obj);
             w.f64(s.x); w.f64(s.y); w.f64(s.sprite); w.f64(s.image); w.f64(s.xscale); w.f64(s.depth);
+            w.u8(s.buildable ? 0 : 1);
+            count++;
         }
-        g_link.Send(net::MSG_INSTANCES, w.buf);
+        if (count)
+        {
+            memcpy(w.buf.data(), &count, 4);
+            g_link.Send(net::MSG_INSTANCES, w.buf);
+        }
+
+        DWORD now = GetTickCount();
+        if (now - g_lastIdsSent >= 2000)
+        {
+            g_lastIdsSent = now;
+            net::Writer iw;
+            iw.u32((uint32_t)list.size());
+            std::unordered_set<int32_t> live;
+            for (auto& s : list)
+            {
+                iw.i32(s.id);
+                live.insert(s.id);
+            }
+            g_link.Send(net::MSG_INST_IDS, iw.buf);
+            for (auto it = g_instSent.begin(); it != g_instSent.end();)
+                it = live.count(it->first) ? std::next(it) : g_instSent.erase(it);
+        }
+
         if (g_deepCopyOk)
             SendVarDiffs(list);
+    }
+
+    void RequestFullCopies(const std::vector<int32_t>& ids)
+    {
+        if (ids.empty())
+            return;
+        net::Writer w;
+        w.u32((uint32_t)ids.size());
+        for (int32_t id : ids)
+            w.i32(id);
+        g_link.Send(net::MSG_INST_REQUEST, w.buf);
+    }
+
+    // Client: map a host instance to one of ours, or ask for a full copy. Returns our id or -1.
+    int32_t MapOrRequest(int32_t hostId, int32_t obj, std::vector<int32_t>& requests)
+    {
+        auto it = g_hostToLocal.find(hostId);
+        if (it != g_hostToLocal.end() && InstExists(it->second) && (int32_t)InstGet(it->second, "object_index") == obj)
+            return it->second;
+        if (InstExists(hostId) && (int32_t)InstGet(hostId, "object_index") == obj && !g_localToHost.count(hostId))
+        {
+            MapSet(hostId, hostId); // both sides loaded the same save: ids usually line up
+            return hostId;
+        }
+        // Never create a bare instance: the game sets many variables right after creating one.
+        DWORD t = GetTickCount();
+        auto p = g_pendingFull.find(hostId);
+        if (g_deepCopyOk && (p == g_pendingFull.end() || t - p->second > 3000))
+        {
+            g_pendingFull[hostId] = t;
+            requests.push_back(hostId);
+        }
+        return -1;
     }
 
     void ApplyInstances(const std::vector<uint8_t>& data)
     {
         net::Reader r(data);
         uint32_t count = r.u32();
-        std::unordered_set<int32_t> hostIds;
-        std::unordered_set<int32_t> mappedLocals;
         std::vector<int32_t> requests;
-        int destroyed = 0;
-
         for (uint32_t k = 0; k < count && r.ok(); k++)
         {
             InstState s;
             s.id = r.i32(); s.obj = r.i32();
             s.x = r.f64(); s.y = r.f64(); s.sprite = r.f64(); s.image = r.f64(); s.xscale = r.f64(); s.depth = r.f64();
+            bool npc = r.u8() != 0;
             if (!r.ok())
                 break;
-            hostIds.insert(s.id);
-
-            int32_t local = -1;
-            auto it = g_hostToLocal.find(s.id);
-            if (it != g_hostToLocal.end() && InstExists(it->second) && (int32_t)InstGet(it->second, "object_index") == s.obj)
-                local = it->second;
-            else if (InstExists(s.id) && (int32_t)InstGet(s.id, "object_index") == s.obj && !mappedLocals.count(s.id) &&
-                     !g_localToHost.count(s.id))
-                local = s.id; // both sides loaded the same save: ids usually line up
-            else
-            {
-                // Never create a bare instance: the game sets many variables right after creating one.
-                // Ask the host for a full copy and create it when that arrives.
-                DWORD t = GetTickCount();
-                auto p = g_pendingFull.find(s.id);
-                if (g_deepCopyOk && (p == g_pendingFull.end() || t - p->second > 3000))
-                {
-                    g_pendingFull[s.id] = t;
-                    requests.push_back(s.id);
-                }
+            int32_t local = MapOrRequest(s.id, s.obj, requests);
+            if (local < 0)
                 continue;
-            }
-            MapSet(s.id, local);
-            mappedLocals.insert(local);
-
+            if (npc)
+                g_npcLocals.insert(local);
             InstSet(local, "x", s.x);
             InstSet(local, "y", s.y);
             InstSet(local, "sprite_index", s.sprite);
@@ -1411,6 +1499,24 @@ namespace
             InstSet(local, "image_xscale", s.xscale);
             g_instancesApplied++;
         }
+        RequestFullCopies(requests);
+        if (!g_firstSnapshotApplied || !requests.empty())
+            Log("instances: %u updates, requested %zu full copies, mapped %zu\n", count, requests.size(), g_hostToLocal.size());
+        g_firstSnapshotApplied = true;
+    }
+
+    // Client: the host's complete list of synced instances. Removes what the host no longer has, cleans up
+    // our own leftovers, forwards what our player built, and re-requests copies that never arrived.
+    void ApplyInstanceIds(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        uint32_t count = r.u32();
+        std::unordered_set<int32_t> hostIds;
+        for (uint32_t k = 0; k < count && r.ok(); k++)
+            hostIds.insert(r.i32());
+        if (!r.ok())
+            return;
+        int destroyed = 0;
 
         for (auto it = g_hostToLocal.begin(); it != g_hostToLocal.end();)
         {
@@ -1421,6 +1527,8 @@ namespace
                     InstDestroy(it->second);
                     destroyed++;
                 }
+                g_npcLocals.erase(it->second);
+                g_clientVarKnown.erase(it->second);
                 g_localToHost.erase(it->second);
                 it = g_hostToLocal.erase(it);
             }
@@ -1428,11 +1536,26 @@ namespace
                 ++it;
         }
 
+        std::vector<int32_t> requests;
+        DWORD t = GetTickCount();
+        for (int32_t id : hostIds)
+        {
+            if (g_hostToLocal.count(id))
+                continue;
+            auto p = g_pendingFull.find(id);
+            if (g_deepCopyOk && (p == g_pendingFull.end() || t - p->second > 3000))
+            {
+                g_pendingFull[id] = t;
+                requests.push_back(id);
+            }
+        }
+        RequestFullCopies(requests);
+
         if (g_cfg.clientDestroyExtra)
         {
             for (auto& local : CollectInstances())
             {
-                if (mappedLocals.count(local.id) || g_clientCreatePending.count(local.id) || g_localToHost.count(local.id))
+                if (g_clientCreatePending.count(local.id) || g_localToHost.count(local.id))
                     continue;
                 if (g_preexisting.count(local.id) || g_mirrorCreated.count(local.id) || !local.buildable)
                 {
@@ -1445,19 +1568,149 @@ namespace
             }
         }
 
-        if (!requests.empty())
-        {
-            net::Writer w;
-            w.u32((uint32_t)requests.size());
-            for (int32_t id : requests)
-                w.i32(id);
-            g_link.Send(net::MSG_INST_REQUEST, w.buf);
-        }
+        if (destroyed || !requests.empty())
+            Log("instances: host has %u, destroyed %d, re-requested %zu, mapped %zu\n",
+                count, destroyed, requests.size(), g_hostToLocal.size());
+    }
 
-        if (!g_firstSnapshotApplied || !requests.empty() || destroyed)
-            Log("instances: host sent %u, requested %zu full copies, destroyed %d, mapped %zu\n",
-                count, requests.size(), destroyed, g_hostToLocal.size());
-        g_firstSnapshotApplied = true;
+    // ---------------------------------------------------------------- the other player's cursor
+    //
+    // Each side sends its mouse position in room coordinates (cameras are independent, so the cursor lands on
+    // the same spot of the map). The other player's cursor is drawn as a layer sprite element on our own
+    // topmost layer: no instance, so no game code runs for it. Guest = blue, host = orange.
+
+    struct CursorApi
+    {
+        gm::TRoutine device_mouse_x = nullptr, device_mouse_y = nullptr;
+        gm::TRoutine layer_create = nullptr, layer_exists = nullptr;
+        gm::TRoutine layer_sprite_create = nullptr, layer_sprite_exists = nullptr;
+        gm::TRoutine layer_sprite_x = nullptr, layer_sprite_y = nullptr, layer_sprite_blend = nullptr;
+        gm::TRoutine layer_sprite_xscale = nullptr, layer_sprite_yscale = nullptr;
+        gm::TRoutine view_get_camera = nullptr, camera_get_view_width = nullptr, window_get_width = nullptr;
+        bool ok = false;
+    } g_cur;
+
+    double g_cursorLayer = -1, g_cursorElem = -1;
+    int g_cursorSpriteAsset = -1;
+    double g_remoteX = 0, g_remoteY = 0;
+    bool g_remoteVisible = false;
+    DWORD g_remoteAt = 0;
+
+    void ResolveCursorApi()
+    {
+        g_cur.device_mouse_x = gm::Find("device_mouse_x");
+        g_cur.device_mouse_y = gm::Find("device_mouse_y");
+        g_cur.layer_create = gm::Find("layer_create");
+        g_cur.layer_exists = gm::Find("layer_exists");
+        g_cur.layer_sprite_create = gm::Find("layer_sprite_create");
+        g_cur.layer_sprite_exists = gm::Find("layer_sprite_exists");
+        g_cur.layer_sprite_x = gm::Find("layer_sprite_x");
+        g_cur.layer_sprite_y = gm::Find("layer_sprite_y");
+        g_cur.layer_sprite_blend = gm::Find("layer_sprite_blend");
+        g_cur.layer_sprite_xscale = gm::Find("layer_sprite_xscale");
+        g_cur.layer_sprite_yscale = gm::Find("layer_sprite_yscale");
+        g_cur.view_get_camera = gm::Find("view_get_camera");
+        g_cur.camera_get_view_width = gm::Find("camera_get_view_width");
+        g_cur.window_get_width = gm::Find("window_get_width");
+        g_cur.ok = g_cur.device_mouse_x && g_cur.device_mouse_y && g_cur.layer_create && g_cur.layer_exists &&
+            g_cur.layer_sprite_create && g_cur.layer_sprite_exists && g_cur.layer_sprite_x && g_cur.layer_sprite_y &&
+            g_cur.layer_sprite_blend;
+        Log("remote cursor api: %s\n", g_cur.ok ? "ok" : "MISSING");
+    }
+
+    bool IsTrue(const RValue& r) { return r.isNumber() && r.asNumber() != 0.0; }
+
+    void SendCursor()
+    {
+        HWND f = GetForegroundWindow();
+        DWORD pid = 0;
+        if (f) GetWindowThreadProcessId(f, &pid);
+        RValue dev = gm::Real(0);
+        RValue x = gm::Call(g_cur.device_mouse_x, 1, &dev);
+        RValue y = gm::Call(g_cur.device_mouse_y, 1, &dev);
+        net::Writer w;
+        w.f64(x.isNumber() ? x.asNumber() : 0);
+        w.f64(y.isNumber() ? y.asNumber() : 0);
+        // Only shown while that player actually has the game in front (option off for two copies on one PC).
+        w.u8(!g_cfg.cursorNeedsFocus || pid == GetCurrentProcessId() ? 1 : 0);
+        g_link.Send(net::MSG_CURSOR, w.buf);
+    }
+
+    void ApplyCursor(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        double x = r.f64(), y = r.f64();
+        bool visible = r.u8() != 0;
+        if (!r.ok())
+            return;
+        g_remoteX = x;
+        g_remoteY = y;
+        g_remoteVisible = visible;
+        g_remoteAt = GetTickCount();
+        static DWORD lastLog = 0;
+        if (GetTickCount() - lastLog > 5000)
+        {
+            lastLog = GetTickCount();
+            Log("cursor: remote at %.0f,%.0f visible=%d (elem %g)\n", x, y, (int)visible, g_cursorElem);
+        }
+    }
+
+    void DrawRemoteCursor()
+    {
+        RValue a = gm::Real(g_cursorLayer);
+        if (g_cursorLayer < 0 || !IsTrue(gm::Call(g_cur.layer_exists, 1, &a)))
+        {
+            // Layers belong to the room: (re)create ours whenever it's missing.
+            RValue d = gm::Real(-15000);
+            RValue id = gm::Call(g_cur.layer_create, 1, &d);
+            g_cursorLayer = id.isNumber() ? id.asNumber() : -1;
+            g_cursorElem = -1;
+            static int logged = 0;
+            if (logged++ < 5)
+                Log("cursor: layer_create -> %g (kind %u)\n", g_cursorLayer, id.kind());
+            if (g_cursorLayer < 0)
+                return;
+        }
+        RValue exArgs[2] = { gm::Real(g_cursorLayer), gm::Real(g_cursorElem) };
+        if (g_cursorElem < 0 || !IsTrue(gm::Call(g_cur.layer_sprite_exists, 2, exArgs)))
+        {
+            RValue args[4] = { gm::Real(g_cursorLayer), gm::Real(-100000), gm::Real(-100000), gm::Real(g_cursorSpriteAsset) };
+            RValue id = gm::Call(g_cur.layer_sprite_create, 4, args);
+            g_cursorElem = id.isNumber() ? id.asNumber() : -1;
+            static int logged = 0;
+            if (logged++ < 5)
+                Log("cursor: layer_sprite_create(layer %g, sprite %d) -> %g (kind %u)\n", g_cursorLayer,
+                    g_cursorSpriteAsset, g_cursorElem, id.kind());
+            if (g_cursorElem < 0)
+                return;
+            // GameMaker colours are BGR: guest's cursor blue, host's orange.
+            double colour = g_cfg.isHost ? 16711680.0 /* c_blue: the guest */ : 4235519.0 /* c_orange: the host */;
+            RValue bargs[2] = { gm::Real(g_cursorElem), gm::Real(colour) };
+            gm::Call(g_cur.layer_sprite_blend, 2, bargs);
+        }
+        bool show = g_remoteVisible && GetTickCount() - g_remoteAt < 1500;
+        double off = g_cfg.cursorDrawOffset; // testing two copies on one PC: both read the same physical mouse
+        RValue xa[2] = { gm::Real(g_cursorElem), gm::Real(show ? g_remoteX + off : -100000) };
+        RValue ya[2] = { gm::Real(g_cursorElem), gm::Real(show ? g_remoteY + off : -100000) };
+        gm::Call(g_cur.layer_sprite_x, 2, xa);
+        gm::Call(g_cur.layer_sprite_y, 2, ya);
+
+        // Same on-screen size as a normal cursor whatever the camera zoom: scale by view width / window width.
+        if (show && g_cur.layer_sprite_xscale && g_cur.layer_sprite_yscale && g_cur.view_get_camera &&
+            g_cur.camera_get_view_width && g_cur.window_get_width)
+        {
+            RValue zero = gm::Real(0);
+            RValue cam = gm::Call(g_cur.view_get_camera, 1, &zero);
+            RValue vw = cam.isNumber() ? gm::Call(g_cur.camera_get_view_width, 1, &cam) : gm::Undefined();
+            RValue ww = gm::Call(g_cur.window_get_width, 0, nullptr);
+            if (vw.isNumber() && ww.isNumber() && ww.asNumber() > 0 && vw.asNumber() > 0)
+            {
+                double scale = vw.asNumber() / ww.asNumber();
+                RValue sx[2] = { gm::Real(g_cursorElem), gm::Real(scale) };
+                gm::Call(g_cur.layer_sprite_xscale, 2, sx);
+                gm::Call(g_cur.layer_sprite_yscale, 2, sx);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- save transfer
@@ -1535,6 +1788,7 @@ namespace
         if (on == g_syncOn)
             return;
         g_syncOn = on;
+        g_syncStartedAt = GetTickCount();
         g_globalCursor = 0;
         if (on)
         {
@@ -1543,12 +1797,14 @@ namespace
                 gd.lastHash = 0;
                 gd.lastLen = 0;
                 gd.seeded = false;
-                gd.engine = false;
+                gd.engine = g_presetEngine.count(gd.name) > 0;
             }
             if (g_cfg.isHost)
             {
                 std::fill(g_globalLast.begin(), g_globalLast.end(), Value{}); // full resend
                 g_varCache.clear();
+                g_instSent.clear();
+                g_lastIdsSent = 0;
             }
             else
             {
@@ -1556,6 +1812,7 @@ namespace
                 g_localToHost.clear();
                 g_clientVarKnown.clear();
                 g_engineVarNames.clear();
+                g_npcLocals.clear();
                 g_clientCreatePending.clear();
                 g_pendingFull.clear();
                 g_mirrorCreated.clear();
@@ -1564,7 +1821,8 @@ namespace
                 for (auto& s : CollectInstances())
                     g_preexisting.insert(s.id);
                 std::fill(g_globalSeeded.begin(), g_globalSeeded.end(), false);
-                std::fill(g_globalEngine.begin(), g_globalEngine.end(), false);
+                for (size_t i = 0; i < g_globalNames.size(); i++)
+                    g_globalEngine[i] = g_presetEngine.count(g_globalNames[i]) > 0;
             }
         }
         Log("sync %s\n", on ? "ON" : "OFF");
@@ -1617,6 +1875,12 @@ namespace
                         SendInstanceFull(r.i32());
                 }
                 break;
+            case net::MSG_CURSOR:
+                ApplyCursor(m.data);
+                break;
+            case net::MSG_INST_IDS:
+                if (!g_cfg.isHost && g_syncOn) ApplyInstanceIds(m.data);
+                break;
             case net::MSG_CLIENT_INST_VARS:
                 if (g_cfg.isHost && g_syncOn && g_deepCopyOk) ApplyClientInstanceVars(m.data);
                 break;
@@ -1654,16 +1918,28 @@ namespace
         return pressed;
     }
 
+    // The game's own visible top-level window (not Aurie's console), focused or not.
+    BOOL CALLBACK FindGameWindow(HWND h, LPARAM)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        char cls[64] = {};
+        GetClassNameA(h, cls, sizeof(cls));
+        if (pid == GetCurrentProcessId() && IsWindowVisible(h) && strcmp(cls, "ConsoleWindowClass") != 0 &&
+            GetWindow(h, GW_OWNER) == nullptr)
+        {
+            g_gameWnd = h;
+            return FALSE;
+        }
+        return TRUE;
+    }
+
     void UpdateTitle()
     {
         if (!g_gameWnd)
         {
-            HWND f = GetForegroundWindow();
-            DWORD pid = 0;
-            if (f) GetWindowThreadProcessId(f, &pid);
-            if (pid == GetCurrentProcessId())
-                g_gameWnd = f;
-            else
+            EnumWindows(FindGameWindow, 0);
+            if (!g_gameWnd)
                 return;
         }
         // Tells each player what to do next.
@@ -1739,6 +2015,10 @@ namespace
             g_timerObj = AssetIndex("obj_timer");
             g_loadObj = AssetIndex("cont_load");
             g_loaderParentObj = AssetIndex("cont_loader_parent");
+            g_cursorSpriteAsset = AssetIndex("spr_mouseCursor_standard");
+            ResolveCursorApi();
+            if (g_cursorSpriteAsset < 0)
+                g_cur.ok = false;
             Log("in-game markers: obj_timer -> %d, cont_load -> %d, cont_loader_parent -> %d\n",
                 g_timerObj, g_loadObj, g_loaderParentObj);
             // Aurie's debug console would sit on top of the game for the players: hide it.
@@ -1811,6 +2091,16 @@ namespace
         }
         if (!g_cfg.isHost && g_cfg.syncGlobals)
             ClientTrackInput();
+        if (g_cur.ok)
+        {
+            static DWORD lastCursor = 0;
+            if (now - lastCursor >= 50)
+            {
+                lastCursor = now;
+                SendCursor();
+            }
+            DrawRemoteCursor();
+        }
         if (g_cfg.isHost && g_cfg.syncInstances && now - g_lastInstancesTick >= (DWORD)g_cfg.instancesIntervalMs)
         {
             g_lastInstancesTick = now;
@@ -1913,6 +2203,7 @@ namespace
         Log("HoneyCoop starting: role=%s host_ip=%s port=%u client_freeze=%d\n",
             g_cfg.isHost ? "host" : "client", g_cfg.hostIp.c_str(), g_cfg.port, (int)g_cfg.clientFreeze);
         LoadHandleTypes();
+        LoadEngineGlobals();
         LoadGlobalNames();
 
         AddVectoredExceptionHandler(0, CrashLogger);

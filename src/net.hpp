@@ -28,6 +28,8 @@ namespace net
         MSG_DS_GLOBALS = 12,      // either way: contents of global ds_list/map/grid structures
         MSG_IN_GAME = 13,         // client -> host: 1 = a save is loaded and running, 0 = back in the menu
         MSG_CLIENT_INST_VARS = 14,// client -> host: instance variables the client player changed
+        MSG_CURSOR = 15,          // either way: this player's mouse position in room coordinates
+        MSG_INST_IDS = 16,        // host -> client: complete list of synced instance ids
     };
 
     struct Message
