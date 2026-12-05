@@ -1,0 +1,1792 @@
+// HoneyCoop: network co-op for "Honey, I Joined a Cult" — one shared cult, two PCs.
+// Loaded as a plain native DLL from mods\native\ (Aurie's mods\aurie\ path is unusable here).
+// Host runs the simulation and streams state; the client mirrors it and sends its player's changes.
+#include "net.hpp"
+#include "gm.hpp"
+#include <tlhelp32.h>
+#include <csetjmp>
+#include <cstdarg>
+#include <cstdio>
+#include <algorithm>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+using gm::RValue;
+
+namespace
+{
+    // ---------------------------------------------------------------- config / logging
+
+    struct Config
+    {
+        bool isHost = true;
+        std::string hostIp = "127.0.0.1";
+        uint16_t port = 27777;
+        bool clientFreeze = true;
+        bool syncGlobals = true;
+        bool syncInstances = true;
+        bool clientDestroyExtra = true;
+        bool autoSync = false;
+        int varInstancesPerTick = 4;
+        int globalDsPerTick = 8;
+        int globalsPerTick = 1500;
+        int globalsIntervalMs = 100;
+        int instancesIntervalMs = 250;
+        std::vector<std::string> instanceParents;
+        std::vector<std::string> globalExclude;
+        std::string shareSave = "AutoSave.sav";
+        std::string receiveSaveAs = "SaveGame5.sav";
+    };
+
+    Config g_cfg;
+    std::string g_dir;
+    HANDLE g_logFile = INVALID_HANDLE_VALUE;
+    CRITICAL_SECTION g_logLock;
+
+    void Log(const char* fmt, ...)
+    {
+        char buf[1024];
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        int n = snprintf(buf, sizeof(buf), "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        va_list ap;
+        va_start(ap, fmt);
+        n += vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
+        va_end(ap);
+        if (n > (int)sizeof(buf) - 1)
+            n = sizeof(buf) - 1;
+        EnterCriticalSection(&g_logLock);
+        if (g_logFile != INVALID_HANDLE_VALUE)
+        {
+            DWORD w;
+            WriteFile(g_logFile, buf, n, &w, nullptr);
+        }
+        LeaveCriticalSection(&g_logLock);
+    }
+
+    std::string Trim(std::string s)
+    {
+        while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+        size_t i = 0;
+        while (i < s.size() && isspace((unsigned char)s[i])) i++;
+        return s.substr(i);
+    }
+
+    std::string Lower(std::string s)
+    {
+        for (auto& c : s) c = (char)tolower((unsigned char)c);
+        return s;
+    }
+
+    std::vector<std::string> SplitList(const std::string& v)
+    {
+        std::vector<std::string> out;
+        size_t start = 0;
+        while (start <= v.size())
+        {
+            size_t comma = v.find(',', start);
+            std::string item = Trim(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            if (!item.empty())
+                out.push_back(item);
+            if (comma == std::string::npos)
+                break;
+            start = comma + 1;
+        }
+        return out;
+    }
+
+    void LoadConfig()
+    {
+        g_cfg.instanceParents = { "obj_npcParent", "obj_buildObjectsParent", "obj_buildConstructionParent",
+            "obj_buildRoomsParent", "obj_buildDecorParent", "obj_buildOrnamentsParent", "obj_buildCarpetsParent",
+            "obj_buildOutdoorParent", "obj_buildDoorsParent", "obj_buildWallDecorParent", "obj_decorFurnitureParent" };
+        g_cfg.globalExclude = { "cam", "view", "mouse", "zoom", "gui", "menu", "hover", "select", "click",
+            "button", "scroll", "drag", "key_", "gamespeed", "save", "load", "tooltip", "cursor", "window",
+            "screen", "display", "fullscreen", "volume", "music", "sound", "audio", "language", "setting", "version" };
+
+        std::ifstream f(g_dir + "honeycoop.ini");
+        std::string line;
+        while (std::getline(f, line))
+        {
+            line = Trim(line);
+            if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[')
+                continue;
+            size_t eq = line.find('=');
+            if (eq == std::string::npos)
+                continue;
+            std::string k = Lower(Trim(line.substr(0, eq))), v = Trim(line.substr(eq + 1));
+            if (k == "role") g_cfg.isHost = Lower(v) != "client";
+            else if (k == "host_ip") g_cfg.hostIp = v;
+            else if (k == "port") g_cfg.port = (uint16_t)atoi(v.c_str());
+            else if (k == "client_freeze") g_cfg.clientFreeze = atoi(v.c_str()) != 0;
+            else if (k == "sync_globals") g_cfg.syncGlobals = atoi(v.c_str()) != 0;
+            else if (k == "sync_instances") g_cfg.syncInstances = atoi(v.c_str()) != 0;
+            else if (k == "client_destroy_extra") g_cfg.clientDestroyExtra = atoi(v.c_str()) != 0;
+            else if (k == "auto_sync") g_cfg.autoSync = atoi(v.c_str()) != 0;
+            else if (k == "var_instances_per_tick") g_cfg.varInstancesPerTick = std::max(1, atoi(v.c_str()));
+            else if (k == "global_ds_per_tick") g_cfg.globalDsPerTick = std::max(1, atoi(v.c_str()));
+            else if (k == "globals_per_tick") g_cfg.globalsPerTick = std::max(1, atoi(v.c_str()));
+            else if (k == "globals_interval_ms") g_cfg.globalsIntervalMs = std::max(10, atoi(v.c_str()));
+            else if (k == "instances_interval_ms") g_cfg.instancesIntervalMs = std::max(20, atoi(v.c_str()));
+            else if (k == "instance_parents") g_cfg.instanceParents = SplitList(v);
+            else if (k == "global_exclude") { g_cfg.globalExclude.clear(); for (auto& s : SplitList(v)) g_cfg.globalExclude.push_back(Lower(s)); }
+            else if (k == "share_save") g_cfg.shareSave = v;
+            else if (k == "receive_save_as") g_cfg.receiveSaveAs = v;
+        }
+    }
+
+    std::string SaveDir()
+    {
+        char buf[MAX_PATH];
+        DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+        return std::string(buf, n) + "\\Honey_I_Joined_A_Cult\\";
+    }
+
+    // ---------------------------------------------------------------- state
+
+    net::Link g_link;
+    gm::Api g_api;
+    bool g_apiReady = false;
+    bool g_syncOn = false;
+    DWORD g_mainTid = 0;
+    HWND g_gameWnd = nullptr;
+    std::string g_lastTitle;
+
+    struct Value
+    {
+        bool valid = false;
+        bool isStr = false;
+        double num = 0;
+        std::string str;
+        bool operator==(const Value& o) const
+        {
+            return valid == o.valid && isStr == o.isStr && (isStr ? str == o.str : num == o.num);
+        }
+    };
+
+    std::vector<std::string> g_globalNames;
+    std::unordered_map<std::string, int> g_globalIndex;
+    std::vector<Value> g_globalLast;   // last value sent (host) / last value known from host (client)
+    std::vector<bool> g_globalSeeded;  // client: host has told us this global's value
+    std::vector<bool> g_globalEngine;  // client: seen changing with nobody acting -> the engine's, never reported
+    size_t g_globalCursor = 0;
+
+    struct InstState
+    {
+        int32_t id;
+        int32_t obj;
+        double x, y, sprite, image, xscale, depth;
+        bool buildable = false; // placed by the player (furniture, rooms, decor...) rather than an NPC
+    };
+
+    int g_timerObj = -1;        // obj_timer only exists while a save is loaded and running
+    int g_loadObj = -1;         // cont_load exists while a save is being loaded
+    int g_loaderParentObj = -1; // parent of every loader controller (cont_contLoad, cont_loadSavedCult...)
+    bool g_peerInGame = false;  // host: the client reported a loaded save
+    int g_reportedInGame = -1;  // client: last in-game state sent to the host
+
+    std::vector<int> g_parentObjs;
+    std::vector<bool> g_parentBuildable;
+    std::unordered_map<int32_t, int32_t> g_hostToLocal;      // client only
+    std::unordered_set<int32_t> g_mirrorCreated;             // client only
+    std::unordered_set<int32_t> g_preexisting;               // client only
+    bool g_firstSnapshotApplied = false;
+
+    DWORD g_lastGlobalsTick = 0, g_lastInstancesTick = 0, g_lastStatusTick = 0;
+    bool g_builtinVarsOk = true;
+    int g_globalsSent = 0, g_globalsApplied = 0, g_instancesApplied = 0;
+
+    // ---------------------------------------------------------------- GML helpers
+
+    Value ReadGlobal(const std::string& name)
+    {
+        Value v;
+        gm::RefString rs;
+        RValue arg = gm::TempString(rs, name.c_str());
+        RValue exists = gm::Call(g_api.variable_global_exists, 1, &arg);
+        if (!exists.isNumber() || exists.asNumber() == 0.0)
+            return v;
+        RValue r = gm::Call(g_api.variable_global_get, 1, &arg);
+        if (r.isNumber())
+        {
+            v.valid = true;
+            v.num = r.asNumber();
+        }
+        else if (r.isString())
+        {
+            v.valid = true;
+            v.isStr = true;
+            v.str = r.asString();
+        }
+        return v;
+    }
+
+    void WriteGlobal(const std::string& name, const Value& v)
+    {
+        gm::RefString rs;
+        RValue args[2];
+        args[0] = gm::TempString(rs, name.c_str());
+        args[1] = v.isStr ? gm::PersistentString(v.str) : gm::Real(v.num);
+        gm::Call(g_api.variable_global_set, 2, args);
+    }
+
+    double InstGet(int32_t id, const char* var)
+    {
+        gm::RefString rs;
+        RValue args[2] = { gm::Real(id), gm::TempString(rs, var) };
+        RValue r = gm::Call(g_api.variable_instance_get, 2, args);
+        if (!r.isNumber())
+        {
+            if (g_builtinVarsOk && !strcmp(var, "x"))
+            {
+                g_builtinVarsOk = false;
+                Log("WARNING: variable_instance_get(id, \"x\") returned kind %u, built-in vars may be unsupported\n", r.kind());
+            }
+            return 0;
+        }
+        return r.asNumber();
+    }
+
+    void InstSet(int32_t id, const char* var, double value)
+    {
+        gm::RefString rs;
+        RValue args[3] = { gm::Real(id), gm::TempString(rs, var), gm::Real(value) };
+        gm::Call(g_api.variable_instance_set, 3, args);
+    }
+
+    bool InstExists(int32_t id)
+    {
+        RValue a = gm::Real(id);
+        RValue r = gm::Call(g_api.instance_exists, 1, &a);
+        return r.isNumber() && r.asNumber() != 0.0;
+    }
+
+    void InstDestroy(int32_t id)
+    {
+        RValue a = gm::Real(id);
+        gm::Call(g_api.instance_destroy, 1, &a);
+    }
+
+    int32_t InstCreate(double x, double y, double depth, int32_t obj)
+    {
+        RValue args[4] = { gm::Real(x), gm::Real(y), gm::Real(depth), gm::Real(obj) };
+        RValue r = gm::Call(g_api.instance_create_depth, 4, args);
+        return r.isNumber() ? (int32_t)r.asNumber() : -1;
+    }
+
+    int AssetIndex(const std::string& name)
+    {
+        gm::RefString rs;
+        RValue a = gm::TempString(rs, name.c_str());
+        RValue r = gm::Call(g_api.asset_get_index, 1, &a);
+        return r.isNumber() ? (int)r.asNumber() : -1;
+    }
+
+    int CountOf(int obj)
+    {
+        if (obj < 0)
+            return 0;
+        RValue a = gm::Real(obj);
+        RValue n = gm::Call(g_api.instance_number, 1, &a);
+        return n.isNumber() ? (int)n.asNumber() : 0;
+    }
+
+    // A save is loaded *and finished loading*: obj_timer exists, the loader (cont_load) is gone, and that
+    // has held for a few seconds. Syncing during the load creates mirrors before the game's own globals
+    // exist, which makes their Create events fail.
+    bool InGame()
+    {
+        static DWORD stableSince = 0;
+        bool now = CountOf(g_timerObj) > 0 && CountOf(g_loadObj) == 0 && CountOf(g_loaderParentObj) == 0;
+        if (!now)
+        {
+            stableSince = 0;
+            return false;
+        }
+        if (!stableSince)
+            stableSince = GetTickCount();
+        return GetTickCount() - stableSince >= 10000;
+    }
+
+    std::vector<InstState> CollectInstances()
+    {
+        std::vector<InstState> out;
+        std::unordered_set<int32_t> seen;
+        for (size_t pi = 0; pi < g_parentObjs.size(); pi++)
+        {
+            int parent = g_parentObjs[pi];
+            RValue a = gm::Real(parent);
+            RValue n = gm::Call(g_api.instance_number, 1, &a);
+            int count = n.isNumber() ? (int)n.asNumber() : 0;
+            for (int i = 0; i < count; i++)
+            {
+                RValue args[2] = { gm::Real(parent), gm::Real(i) };
+                RValue r = gm::Call(g_api.instance_find, 2, args);
+                if (!r.isNumber())
+                    continue;
+                int32_t id = (int32_t)r.asNumber();
+                if (id < 0 || !seen.insert(id).second)
+                    continue;
+                InstState s;
+                s.id = id;
+                s.obj = (int32_t)InstGet(id, "object_index");
+                s.x = InstGet(id, "x");
+                s.y = InstGet(id, "y");
+                s.sprite = InstGet(id, "sprite_index");
+                s.image = InstGet(id, "image_index");
+                s.xscale = InstGet(id, "image_xscale");
+                s.depth = InstGet(id, "depth");
+                s.buildable = g_parentBuildable[pi];
+                out.push_back(s);
+            }
+        }
+        return out;
+    }
+
+    // What the mod is doing right now, written to the log if the game crashes.
+    char g_breadcrumb[256] = "idle";
+    void Crumb(const char* fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(g_breadcrumb, sizeof(g_breadcrumb), fmt, ap);
+        va_end(ap);
+    }
+
+    LONG CALLBACK CrashLogger(PEXCEPTION_POINTERS info)
+    {
+        DWORD code = info->ExceptionRecord->ExceptionCode;
+        if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW)
+            return EXCEPTION_CONTINUE_SEARCH;
+        static int logged = 0;
+        if (logged++ < 5)
+            Log("CRASH 0x%08lX at %p (thread %lu) while: %s\n", code, info->ExceptionRecord->ExceptionAddress,
+                GetCurrentThreadId(), g_breadcrumb);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // Guard for the start-up probe only: GML calls made before the runner has created its global
+    // object fault; an access violation inside the guard is turned into "not ready yet".
+    jmp_buf g_guardJmp;
+    volatile bool g_guardActive = false;
+    volatile DWORD g_guardTid = 0;
+
+    LONG CALLBACK GuardHandler(PEXCEPTION_POINTERS info)
+    {
+        if (g_guardActive && GetCurrentThreadId() == g_guardTid &&
+            info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+        {
+            g_guardActive = false;
+            longjmp(g_guardJmp, 1);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    bool GuardedGameReady()
+    {
+        static PVOID handler = nullptr;
+        if (!handler)
+            handler = AddVectoredExceptionHandler(1, GuardHandler);
+        static bool ready;
+        ready = false;
+        g_guardTid = GetCurrentThreadId();
+        if (setjmp(g_guardJmp) == 0)
+        {
+            g_guardActive = true;
+            ready = ReadGlobal("day").valid;
+            g_guardActive = false;
+        }
+        else
+            Log("start probe faulted (runner not ready yet)\n");
+        return ready;
+    }
+
+    // ---------------------------------------------------------------- globals sync
+
+    int HandleType(const std::string& n);
+    bool TranslateId(double& v, int dir);
+
+    // Globals holding ds_list/ds_grid/... handles: the number is a per-process id, never data to copy.
+    bool IsHandleName(const std::string& n)
+    {
+        static const char* camel[] = { "List", "Grid", "Map", "Queue", "Stack", "Buffer", "Surface", "Priority" };
+        for (auto c : camel)
+            if (n.find(c) != std::string::npos)
+                return true;
+        static const char* prefixes[] = { "list", "grid", "ds_", "surf", "buffer", "queue", "stack" };
+        for (auto p : prefixes)
+            if (n.compare(0, strlen(p), p) == 0)
+                return true;
+        return false;
+    }
+
+    void LoadGlobalNames()
+    {
+        std::ifstream f(g_dir + "globals.txt");
+        std::string line;
+        while (std::getline(f, line))
+        {
+            line = Trim(line);
+            if (line.empty())
+                continue;
+            std::string low = Lower(line);
+            bool excluded = false;
+            for (auto& ex : g_cfg.globalExclude)
+                if (low.find(ex) != std::string::npos) { excluded = true; break; }
+            if (excluded || IsHandleName(line) || HandleType(line) != 0)
+                continue;
+            g_globalIndex[line] = (int)g_globalNames.size();
+            g_globalNames.push_back(line);
+        }
+        g_globalLast.assign(g_globalNames.size(), Value{});
+        g_globalSeeded.assign(g_globalNames.size(), false);
+        g_globalEngine.assign(g_globalNames.size(), false);
+        Log("globals: %zu synced names loaded from globals.txt\n", g_globalNames.size());
+    }
+
+    void WriteValue(net::Writer& w, const std::string& name, const Value& v)
+    {
+        w.str(name);
+        w.u8(v.isStr ? 1 : 0);
+        if (v.isStr) w.str(v.str); else w.f64(v.num);
+    }
+
+    // Host: send globals whose value changed since last sent (round robin, a slice per tick).
+    void ScanGlobals()
+    {
+        if (g_globalNames.empty())
+            return;
+        net::Writer w;
+        uint32_t count = 0;
+        w.u32(0);
+        size_t n = std::min<size_t>(g_cfg.globalsPerTick, g_globalNames.size());
+        for (size_t k = 0; k < n; k++)
+        {
+            size_t i = g_globalCursor;
+            g_globalCursor = (g_globalCursor + 1) % g_globalNames.size();
+            Value v = ReadGlobal(g_globalNames[i]);
+            if (!v.valid || v == g_globalLast[i])
+                continue;
+            g_globalLast[i] = v;
+            WriteValue(w, g_globalNames[i], v);
+            count++;
+        }
+        if (!count)
+            return;
+        memcpy(w.buf.data(), &count, 4);
+        g_link.Send(net::MSG_GLOBALS, w.buf);
+        g_globalsSent += count;
+    }
+
+    void ApplyGlobals(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        uint32_t count = r.u32();
+        for (uint32_t k = 0; k < count && r.ok(); k++)
+        {
+            std::string name = r.str();
+            Value v;
+            v.valid = true;
+            v.isStr = r.u8() != 0;
+            if (v.isStr) v.str = r.str(); else v.num = r.f64();
+            if (!r.ok())
+                break;
+            auto it = g_globalIndex.find(name);
+            if (it == g_globalIndex.end())
+                continue;
+            if (!g_cfg.isHost && !v.isStr)
+                TranslateId(v.num, +1);
+            WriteGlobal(name, v);
+            g_globalLast[it->second] = v;
+            g_globalSeeded[it->second] = true;
+            g_globalsApplied++;
+        }
+    }
+
+    // ---------------------------------------------------------------- handle types (from the game's bytecode)
+
+    enum VarType : uint8_t { VT_REAL = 0, VT_STRING = 1, VT_LIST = 2, VT_MAP = 3, VT_GRID = 4 };
+    enum DsType { DS_MAP = 1, DS_LIST = 2, DS_GRID = 5 };
+    bool g_deepCopyOk = false;
+
+    // name -> handle type, inferred offline from the game's own bytecode (tools\handle_types.py).
+    // 0 = not a handle; DS_LIST/DS_MAP/DS_GRID = copy contents; -1 = other handle (particles, paths,
+    // surfaces, queues...): never copied, each side keeps the one its own code made.
+    std::unordered_map<std::string, int> g_handleTypes;
+
+    struct GlobalDs
+    {
+        std::string name;
+        int type = 0;
+        size_t lastHash = 0;
+        size_t lastLen = 0;
+        bool seeded = false;
+        bool engine = false; // client: changes with nobody acting -> never reported
+    };
+    std::vector<GlobalDs> g_globalDs;
+    std::unordered_map<std::string, size_t> g_globalDsIndex;
+    size_t g_globalDsCursor = 0;
+
+    bool Excluded(const std::string& name)
+    {
+        std::string low = Lower(name);
+        for (auto& ex : g_cfg.globalExclude)
+            if (low.find(ex) != std::string::npos)
+                return true;
+        return false;
+    }
+
+    void LoadHandleTypes()
+    {
+        std::ifstream f(g_dir + "handles.txt");
+        std::string line;
+        while (std::getline(f, line))
+        {
+            size_t t1 = line.find('\t');
+            if (t1 == std::string::npos)
+                continue;
+            size_t t2 = line.find('\t', t1 + 1);
+            std::string name = line.substr(0, t1), type = line.substr(t1 + 1, t2 - t1 - 1);
+            std::string scope = t2 == std::string::npos ? "" : Trim(line.substr(t2 + 1));
+            int code = type == "list" ? DS_LIST : type == "map" ? DS_MAP : type == "grid" ? DS_GRID : -1;
+            auto it = g_handleTypes.find(name);
+            if (it == g_handleTypes.end() || it->second == -1)
+                g_handleTypes[name] = code;
+            if (scope == "global" && code > 0 && !Excluded(name) && !g_globalDsIndex.count(name))
+            {
+                g_globalDsIndex[name] = g_globalDs.size();
+                GlobalDs gd;
+                gd.name = name;
+                gd.type = code;
+                g_globalDs.push_back(gd);
+            }
+        }
+        Log("handle types: %zu variables, %zu global ds structures to sync\n", g_handleTypes.size(), g_globalDs.size());
+    }
+
+    int HandleType(const std::string& n)
+    {
+        auto it = g_handleTypes.find(n);
+        return it == g_handleTypes.end() ? 0 : it->second;
+    }
+
+    bool DsExists(double id, int type)
+    {
+        if (id < 0 || id != (double)(int64_t)id)
+            return false;
+        RValue args[2] = { gm::Real(id), gm::Real(type) };
+        RValue r = gm::Call(g_api.ds_exists, 2, args);
+        return r.isNumber() && r.asNumber() != 0.0;
+    }
+
+    std::string DsWrite(double id, int type)
+    {
+        RValue a = gm::Real(id);
+        gm::TRoutine f = type == DS_LIST ? g_api.ds_list_write : type == DS_MAP ? g_api.ds_map_write : g_api.ds_grid_write;
+        RValue r = gm::Call(f, 1, &a);
+        return r.isString() ? r.asString() : std::string();
+    }
+
+    void DsRead(double id, int type, const std::string& data)
+    {
+        RValue args[2] = { gm::Real(id), gm::PersistentString(data) };
+        gm::Call(type == DS_LIST ? g_api.ds_list_read : type == DS_MAP ? g_api.ds_map_read : g_api.ds_grid_read, 2, args);
+    }
+
+    double DsCreate(int type)
+    {
+        RValue id;
+        if (type == DS_LIST) id = gm::Call(g_api.ds_list_create, 0, nullptr);
+        else if (type == DS_MAP) id = gm::Call(g_api.ds_map_create, 0, nullptr);
+        else
+        {
+            RValue wh[2] = { gm::Real(1), gm::Real(1) };
+            id = gm::Call(g_api.ds_grid_create, 2, wh);
+        }
+        return id.isNumber() ? id.asNumber() : -1;
+    }
+
+    // ---------------------------------------------------------------- instance-id translation (client only)
+
+    std::unordered_map<int32_t, int32_t> g_localToHost;
+
+    void MapSet(int32_t host, int32_t local)
+    {
+        auto old = g_hostToLocal.find(host);
+        if (old != g_hostToLocal.end())
+            g_localToHost.erase(old->second);
+        g_hostToLocal[host] = local;
+        g_localToHost[local] = host;
+    }
+
+    // dir +1: host id -> our id. dir -1: our id -> host id.
+    bool TranslateId(double& v, int dir)
+    {
+        if (v < 100000 || v >= 10000000 || v != (double)(int64_t)v)
+            return false;
+        auto& m = dir > 0 ? g_hostToLocal : g_localToHost;
+        auto it = m.find((int32_t)v);
+        if (it == m.end() || it->first == it->second)
+            return false;
+        v = it->second;
+        return true;
+    }
+
+    int HexDigit(char c)
+    {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    }
+
+    // Rewrites instance ids inside a ds_*_write blob. The blob is only touched if it parses exactly
+    // (header, element count, every element) — anything unexpected leaves it as is.
+    bool TranslateBlob(int type, std::string& hex, int dir)
+    {
+        if ((dir > 0 ? g_hostToLocal : g_localToHost).empty() || hex.size() % 2)
+            return false;
+        size_t n = hex.size() / 2;
+        std::vector<uint8_t> b(n);
+        for (size_t i = 0; i < n; i++)
+        {
+            int hi = HexDigit(hex[2 * i]), lo = HexDigit(hex[2 * i + 1]);
+            if (hi < 0 || lo < 0)
+                return false;
+            b[i] = (uint8_t)(hi << 4 | lo);
+        }
+        size_t p = 4;
+        auto rd32 = [&](int32_t& v) { if (p + 4 > n) return false; memcpy(&v, &b[p], 4); p += 4; return true; };
+        int64_t elems = 0;
+        int32_t a = 0, c = 0;
+        if (type == DS_GRID)
+        {
+            if (!rd32(a) || !rd32(c) || a < 0 || c < 0) return false;
+            elems = (int64_t)a * c;
+        }
+        else
+        {
+            if (!rd32(a) || a < 0) return false;
+            elems = type == DS_MAP ? 2LL * a : a;
+        }
+        std::vector<size_t> reals;
+        for (int64_t e = 0; e < elems; e++)
+        {
+            int32_t kind;
+            if (!rd32(kind)) return false;
+            switch (kind)
+            {
+            case 0: if (p + 8 > n) return false; reals.push_back(p); p += 8; break;
+            case 1: { int32_t len; if (!rd32(len) || len < 0 || p + len > n) return false; p += len; break; }
+            case 5: break;
+            case 7: if (p + 4 > n) return false; p += 4; break;
+            case 10: case 13: if (p + 8 > n) return false; p += 8; break;
+            default: return false;
+            }
+        }
+        if (p != n)
+        {
+            static int warned = 0;
+            if (warned++ < 5)
+                Log("blob layout not recognised (type %d, %zu bytes, parsed %zu) - ids inside not translated\n", type, n, p);
+            return false;
+        }
+        bool changed = false;
+        for (size_t pos : reals)
+        {
+            double d;
+            memcpy(&d, &b[pos], 8);
+            if (TranslateId(d, dir))
+            {
+                memcpy(&b[pos], &d, 8);
+                changed = true;
+            }
+        }
+        if (!changed)
+            return false;
+        static const char* digits = "0123456789ABCDEF";
+        for (size_t i = 0; i < n; i++)
+        {
+            hex[2 * i] = digits[b[i] >> 4];
+            hex[2 * i + 1] = digits[b[i] & 15];
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------------- instance variables
+
+    struct VarEntry
+    {
+        std::string name;
+        uint8_t type = VT_REAL;
+        double num = 0;
+        std::string str; // string value or ds blob
+    };
+
+    bool InstanceVarExcluded(const std::string& name)
+    {
+        std::string low = Lower(name);
+        static const char* per_player[] = { "mouse", "hover", "click", "select", "tooltip", "cursor" };
+        for (auto s : per_player)
+            if (low.find(s) != std::string::npos)
+                return true;
+        return false;
+    }
+
+    // Every user variable of one instance; ds_list/map/grid contents serialized, other handles skipped.
+    std::vector<VarEntry> DumpVars(int32_t id)
+    {
+        std::vector<VarEntry> out;
+        Crumb("DumpVars #%d get_names", id);
+        RValue a = gm::Real(id);
+        RValue names = gm::Call(g_api.variable_instance_get_names, 1, &a);
+        RValue lenR = gm::Call(g_api.array_length_1d, 1, &names);
+        int len = lenR.isNumber() ? (int)lenR.asNumber() : 0;
+        out.reserve(len);
+        for (int i = 0; i < len; i++)
+        {
+            RValue args[2] = { names, gm::Real(i) };
+            RValue nameR = gm::Call(g_api.array_get, 2, args);
+            if (!nameR.isString())
+                continue;
+            VarEntry e;
+            e.name = nameR.asString();
+            if (InstanceVarExcluded(e.name))
+                continue;
+            Crumb("DumpVars #%d var %s", id, e.name.c_str());
+            gm::RefString rs;
+            RValue gargs[2] = { gm::Real(id), gm::TempString(rs, e.name.c_str()) };
+            RValue v = gm::Call(g_api.variable_instance_get, 2, gargs);
+            int handle = HandleType(e.name);
+            if (v.isString())
+            {
+                e.type = VT_STRING;
+                e.str = v.asString();
+            }
+            else if (v.isNumber())
+            {
+                e.num = v.asNumber();
+                if (handle == -1)
+                    continue;
+                if (handle)
+                {
+                    if (!DsExists(e.num, handle))
+                        continue;
+                    e.type = handle == DS_LIST ? VT_LIST : handle == DS_MAP ? VT_MAP : VT_GRID;
+                    e.str = DsWrite(e.num, handle);
+                }
+            }
+            else
+                continue; // arrays/structs: not supported yet
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+
+    void WriteEntries(net::Writer& w, const std::vector<VarEntry>& es)
+    {
+        w.u32((uint32_t)es.size());
+        for (auto& e : es)
+        {
+            w.str(e.name);
+            w.u8(e.type);
+            if (e.type == VT_REAL) w.f64(e.num); else w.str(e.str);
+        }
+    }
+
+    bool ReadEntries(net::Reader& r, std::vector<VarEntry>& es)
+    {
+        uint32_t n = r.u32();
+        for (uint32_t k = 0; k < n && r.ok(); k++)
+        {
+            VarEntry e;
+            e.name = r.str();
+            e.type = r.u8();
+            if (e.type == VT_REAL) e.num = r.f64(); else e.str = r.str();
+            if (r.ok())
+                es.push_back(std::move(e));
+        }
+        return r.ok();
+    }
+
+    int DsTypeOf(uint8_t vt) { return vt == VT_LIST ? DS_LIST : vt == VT_MAP ? DS_MAP : DS_GRID; }
+
+    void TranslateEntries(std::vector<VarEntry>& es, int dir)
+    {
+        for (auto& e : es)
+        {
+            if (e.type == VT_REAL) TranslateId(e.num, dir);
+            else if (e.type != VT_STRING) TranslateBlob(DsTypeOf(e.type), e.str, dir);
+        }
+    }
+
+    // Sets variables on one of our instances. ds contents go into the structure the instance already
+    // has (made by its own Create event: right type, no leak); one is created only if it has none.
+    int ApplyEntries(int32_t local, const std::vector<VarEntry>& es)
+    {
+        int structs = 0;
+        for (auto& e : es)
+        {
+            Crumb("ApplyEntries #%d var %s type %d", local, e.name.c_str(), e.type);
+            gm::RefString rs;
+            RValue args[3] = { gm::Real(local), gm::TempString(rs, e.name.c_str()), gm::Undefined() };
+            if (e.type == VT_REAL)
+                args[2] = gm::Real(e.num);
+            else if (e.type == VT_STRING)
+                args[2] = gm::PersistentString(e.str);
+            else
+            {
+                int type = DsTypeOf(e.type);
+                RValue cur = gm::Call(g_api.variable_instance_get, 2, args);
+                structs++;
+                if (cur.isNumber() && DsExists(cur.asNumber(), type))
+                {
+                    DsRead(cur.asNumber(), type, e.str);
+                    continue;
+                }
+                double id = DsCreate(type);
+                if (id < 0)
+                    continue;
+                DsRead(id, type, e.str);
+                args[2] = gm::Real(id);
+            }
+            gm::Call(g_api.variable_instance_set, 3, args);
+        }
+        return structs;
+    }
+
+    // ---------------------------------------------------------------- full copies (host -> client)
+
+    void SendInstanceFull(int32_t id)
+    {
+        if (!InstExists(id))
+            return;
+        net::Writer w;
+        w.i32(id);
+        w.i32((int32_t)InstGet(id, "object_index"));
+        w.f64(InstGet(id, "x"));
+        w.f64(InstGet(id, "y"));
+        w.f64(InstGet(id, "depth"));
+        WriteEntries(w, DumpVars(id));
+        g_link.Send(net::MSG_INST_FULL, w.buf);
+    }
+
+    std::unordered_map<int32_t, DWORD> g_pendingFull; // client: host id -> when requested
+
+    // Client: create the mirror of a host instance with all its variables set before any of its events run.
+    void ApplyInstanceFull(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        int32_t hostId = r.i32(), obj = r.i32();
+        double x = r.f64(), y = r.f64(), depth = r.f64();
+        std::vector<VarEntry> es;
+        if (!r.ok() || !ReadEntries(r, es))
+            return;
+        g_pendingFull.erase(hostId);
+        auto it = g_hostToLocal.find(hostId);
+        if (it != g_hostToLocal.end() && InstExists(it->second))
+            return;
+        int32_t local = InstCreate(x, y, depth, obj);
+        if (local < 0)
+            return;
+        TranslateEntries(es, +1);
+        int structs = ApplyEntries(local, es);
+        MapSet(hostId, local);
+        g_mirrorCreated.insert(local);
+        Log("instances: created mirror of host #%d (obj %d) as #%d with %zu vars (%d ds structures)\n",
+            hostId, obj, local, es.size(), structs);
+    }
+
+    // ---------------------------------------------------------------- continuous variable diffs (host -> client)
+
+    std::unordered_map<int32_t, std::unordered_map<std::string, std::string>> g_varCache; // host: last sent
+    size_t g_varCursor = 0;
+    int g_varUpdatesSent = 0, g_varUpdatesApplied = 0;
+
+    std::string EntryKey(const VarEntry& e)
+    {
+        std::string k(1, (char)e.type);
+        if (e.type == VT_REAL) k.append(reinterpret_cast<const char*>(&e.num), 8);
+        else k += e.str;
+        return k;
+    }
+
+    void SendVarDiffs(const std::vector<InstState>& list)
+    {
+        if (list.empty())
+            return;
+        int n = std::min<int>(g_cfg.varInstancesPerTick, (int)list.size());
+        for (int k = 0; k < n; k++)
+        {
+            int32_t id = list[g_varCursor++ % list.size()].id;
+            auto& cache = g_varCache[id];
+            std::vector<VarEntry> changed;
+            for (auto& e : DumpVars(id))
+            {
+                std::string key = EntryKey(e);
+                auto c = cache.find(e.name);
+                if (c != cache.end() && c->second == key)
+                    continue;
+                cache[e.name] = std::move(key);
+                changed.push_back(std::move(e));
+            }
+            if (changed.empty())
+                continue;
+            net::Writer w;
+            w.i32(id);
+            WriteEntries(w, changed);
+            g_link.Send(net::MSG_INST_VARS, w.buf);
+            g_varUpdatesSent += (int)changed.size();
+        }
+        if (g_varCache.size() > list.size() * 2)
+        {
+            std::unordered_set<int32_t> live;
+            for (auto& s : list) live.insert(s.id);
+            for (auto it = g_varCache.begin(); it != g_varCache.end();)
+                it = live.count(it->first) ? std::next(it) : g_varCache.erase(it);
+        }
+    }
+
+    void ApplyVarDiffs(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        int32_t hostId = r.i32();
+        std::vector<VarEntry> es;
+        if (!r.ok() || !ReadEntries(r, es))
+            return;
+        auto it = g_hostToLocal.find(hostId);
+        if (it == g_hostToLocal.end() || !InstExists(it->second))
+            return;
+        TranslateEntries(es, +1);
+        ApplyEntries(it->second, es);
+        g_varUpdatesApplied += (int)es.size();
+    }
+
+    // ---------------------------------------------------------------- things the client player builds
+
+    std::unordered_set<int32_t> g_clientCreatePending; // client: our ids sent to the host, awaiting its id
+
+    void SendClientCreate(int32_t local)
+    {
+        net::Writer w;
+        w.i32(local);
+        w.i32((int32_t)InstGet(local, "object_index"));
+        w.f64(InstGet(local, "x"));
+        w.f64(InstGet(local, "y"));
+        w.f64(InstGet(local, "depth"));
+        std::vector<VarEntry> es = DumpVars(local);
+        TranslateEntries(es, -1);
+        WriteEntries(w, es);
+        g_link.Send(net::MSG_CLIENT_CREATE, w.buf);
+        g_clientCreatePending.insert(local);
+        Log("client build: sent our #%d (obj %d) to the host\n", local, (int32_t)InstGet(local, "object_index"));
+    }
+
+    // Host: the client player built something — make it real here and tell the client our id for it.
+    void ApplyClientCreate(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        int32_t clientId = r.i32(), obj = r.i32();
+        double x = r.f64(), y = r.f64(), depth = r.f64();
+        std::vector<VarEntry> es;
+        if (!r.ok() || !ReadEntries(r, es))
+            return;
+        int32_t id = InstCreate(x, y, depth, obj);
+        if (id < 0)
+            return;
+        InstSet(id, "x", x);
+        InstSet(id, "y", y);
+        ApplyEntries(id, es);
+        net::Writer w;
+        w.i32(clientId);
+        w.i32(id);
+        g_link.Send(net::MSG_CREATE_ACK, w.buf);
+        Log("client build: created client's #%d (obj %d) here as #%d\n", clientId, obj, id);
+    }
+
+    void ApplyCreateAck(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        int32_t clientId = r.i32(), hostId = r.i32();
+        if (!r.ok())
+            return;
+        g_clientCreatePending.erase(clientId);
+        MapSet(hostId, clientId);
+        Log("client build: host confirmed our #%d as its #%d\n", clientId, hostId);
+    }
+
+    // ---------------------------------------------------------------- global ds contents (both ways)
+
+    int g_dsSent = 0, g_dsApplied = 0;
+
+    // Host: send global ds structures whose contents changed (round robin, a slice per tick).
+    void ScanGlobalDs()
+    {
+        if (g_globalDs.empty())
+            return;
+        net::Writer w;
+        w.u32(0);
+        uint32_t count = 0;
+        size_t n = std::min<size_t>(g_cfg.globalDsPerTick, g_globalDs.size());
+        for (size_t k = 0; k < n; k++)
+        {
+            GlobalDs& gd = g_globalDs[g_globalDsCursor];
+            g_globalDsCursor = (g_globalDsCursor + 1) % g_globalDs.size();
+            Crumb("ScanGlobalDs %s", gd.name.c_str());
+            Value v = ReadGlobal(gd.name);
+            if (!v.valid || v.isStr || !DsExists(v.num, gd.type))
+                continue;
+            std::string blob = DsWrite(v.num, gd.type);
+            size_t h = std::hash<std::string>()(blob);
+            if (h == gd.lastHash && blob.size() == gd.lastLen)
+                continue;
+            gd.lastHash = h;
+            gd.lastLen = blob.size();
+            if (blob.size() > (8u << 20))
+            {
+                Log("global ds %s too big to sync (%zu bytes)\n", gd.name.c_str(), blob.size());
+                continue;
+            }
+            w.str(gd.name);
+            w.str(blob);
+            count++;
+        }
+        if (!count)
+            return;
+        memcpy(w.buf.data(), &count, 4);
+        g_link.Send(net::MSG_DS_GLOBALS, w.buf);
+        g_dsSent += count;
+    }
+
+    // ---------------------------------------------------------------- client player actions
+    //
+    // The client's own engine keeps changing state (its alarms, the Create events of mirrored instances...),
+    // none of which may be sent to the host. So the client only reports what changed *around a player
+    // action*: snapshot when a mouse button goes down, compare shortly after it comes back up.
+
+    // After a player action: compare every non-engine global / global ds with its last known value,
+    // spread over several frames so the game doesn't hitch. Last known values stay current without a
+    // snapshot: host updates set them, and anything that changes on its own is engine state (skipped).
+    struct ActionScan
+    {
+        bool active = false;
+        size_t gi = 0, di = 0;
+        net::Writer gw, dw;
+        uint32_t gcount = 0, dcount = 0;
+    } g_scan;
+
+    void ClientStartActionScan()
+    {
+        g_scan = ActionScan{};
+        g_scan.active = true;
+        g_scan.gw.u32(0);
+        g_scan.dw.u32(0);
+    }
+
+    void ClientStepActionScan()
+    {
+        size_t gEnd = std::min(g_scan.gi + 2500, g_globalNames.size());
+        for (; g_scan.gi < gEnd; g_scan.gi++)
+        {
+            size_t i = g_scan.gi;
+            if (!g_globalSeeded[i] || g_globalEngine[i])
+                continue;
+            Value v = ReadGlobal(g_globalNames[i]);
+            if (!v.valid || v == g_globalLast[i])
+                continue;
+            g_globalLast[i] = v;
+            Value out = v;
+            if (!out.isStr)
+                TranslateId(out.num, -1);
+            WriteValue(g_scan.gw, g_globalNames[i], out);
+            g_scan.gcount++;
+            if (v.isStr) Log("client action: %s = \"%s\"\n", g_globalNames[i].c_str(), v.str.c_str());
+            else Log("client action: %s = %g\n", g_globalNames[i].c_str(), v.num);
+        }
+        size_t dEnd = std::min(g_scan.di + 150, g_globalDs.size());
+        for (; g_scan.di < dEnd; g_scan.di++)
+        {
+            GlobalDs& gd = g_globalDs[g_scan.di];
+            if (!gd.seeded || gd.engine)
+                continue;
+            Value v = ReadGlobal(gd.name);
+            if (!v.valid || v.isStr || !DsExists(v.num, gd.type))
+                continue;
+            std::string blob = DsWrite(v.num, gd.type);
+            size_t h = std::hash<std::string>()(blob);
+            if (h == gd.lastHash && blob.size() == gd.lastLen)
+                continue;
+            gd.lastHash = h;
+            gd.lastLen = blob.size();
+            TranslateBlob(gd.type, blob, -1);
+            g_scan.dw.str(gd.name);
+            g_scan.dw.str(blob);
+            g_scan.dcount++;
+            Log("client action: global ds %s (%zu bytes)\n", gd.name.c_str(), blob.size());
+        }
+        if (g_scan.gi < g_globalNames.size() || g_scan.di < g_globalDs.size())
+            return;
+        if (g_scan.gcount)
+        {
+            memcpy(g_scan.gw.buf.data(), &g_scan.gcount, 4);
+            g_link.Send(net::MSG_CLIENT_GLOBALS, g_scan.gw.buf);
+            g_globalsSent += g_scan.gcount;
+        }
+        if (g_scan.dcount)
+        {
+            memcpy(g_scan.dw.buf.data(), &g_scan.dcount, 4);
+            g_link.Send(net::MSG_DS_GLOBALS, g_scan.dw.buf);
+            g_dsSent += g_scan.dcount;
+        }
+        g_scan.active = false;
+    }
+
+    // Background, while the player isn't acting: whatever changes locally (and didn't come from the host)
+    // is the client's own engine at work. Those globals/structures are never reported afterwards.
+    void ClientLearnEngine()
+    {
+        static int learned = 0;
+        size_t n = std::min<size_t>(g_cfg.globalsPerTick, g_globalNames.size());
+        for (size_t k = 0; k < n && !g_globalNames.empty(); k++)
+        {
+            size_t i = g_globalCursor;
+            g_globalCursor = (g_globalCursor + 1) % g_globalNames.size();
+            if (!g_globalSeeded[i] || g_globalEngine[i])
+                continue;
+            Value v = ReadGlobal(g_globalNames[i]);
+            if (!v.valid || v == g_globalLast[i])
+                continue;
+            g_globalLast[i] = v;
+            g_globalEngine[i] = true;
+            if (learned++ < 200)
+                Log("client: '%s' changes on its own, treated as engine state\n", g_globalNames[i].c_str());
+        }
+        size_t m = std::min<size_t>(g_cfg.globalDsPerTick, g_globalDs.size());
+        for (size_t k = 0; k < m && !g_globalDs.empty(); k++)
+        {
+            GlobalDs& gd = g_globalDs[g_globalDsCursor];
+            g_globalDsCursor = (g_globalDsCursor + 1) % g_globalDs.size();
+            if (!gd.seeded || gd.engine)
+                continue;
+            Value v = ReadGlobal(gd.name);
+            if (!v.valid || v.isStr || !DsExists(v.num, gd.type))
+                continue;
+            std::string blob = DsWrite(v.num, gd.type);
+            size_t h = std::hash<std::string>()(blob);
+            if (h == gd.lastHash && blob.size() == gd.lastLen)
+                continue;
+            gd.lastHash = h;
+            gd.lastLen = blob.size();
+            gd.engine = true;
+            if (learned++ < 200)
+                Log("client: global ds '%s' changes on its own, treated as engine state\n", gd.name.c_str());
+        }
+    }
+
+    void ClientTrackInput()
+    {
+        static bool wasDown = false;
+        static DWORD reportAt = 0;
+        static DWORD lastLearn = 0;
+        HWND f = GetForegroundWindow();
+        DWORD pid = 0;
+        if (f) GetWindowThreadProcessId(f, &pid);
+        bool focused = pid == GetCurrentProcessId();
+        bool down = focused && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000));
+        if (!down && wasDown)
+            reportAt = GetTickCount() + 400; // let the game run the action first
+        wasDown = down;
+        if (reportAt && GetTickCount() >= reportAt && !g_scan.active)
+        {
+            reportAt = 0;
+            ClientStartActionScan();
+        }
+        if (g_scan.active)
+            ClientStepActionScan();
+        bool acting = down || reportAt || g_scan.active;
+        if (!acting && GetTickCount() - lastLearn >= (DWORD)g_cfg.globalsIntervalMs)
+        {
+            lastLearn = GetTickCount();
+            ClientLearnEngine();
+        }
+    }
+
+    void ApplyGlobalDs(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        uint32_t count = r.u32();
+        for (uint32_t k = 0; k < count && r.ok(); k++)
+        {
+            std::string name = r.str(), blob = r.str();
+            if (!r.ok())
+                break;
+            auto it = g_globalDsIndex.find(name);
+            if (it == g_globalDsIndex.end())
+                continue;
+            GlobalDs& gd = g_globalDs[it->second];
+            Crumb("ApplyGlobalDs %s", name.c_str());
+            if (!g_cfg.isHost)
+                TranslateBlob(gd.type, blob, +1);
+            Value v = ReadGlobal(name);
+            double id = (v.valid && !v.isStr && DsExists(v.num, gd.type)) ? v.num : -1;
+            if (id < 0)
+            {
+                id = DsCreate(gd.type);
+                if (id < 0)
+                    continue;
+                WriteGlobal(name, Value{ true, false, id, {} });
+            }
+            DsRead(id, gd.type, blob);
+            std::string after = DsWrite(id, gd.type);
+            gd.lastHash = std::hash<std::string>()(after);
+            gd.lastLen = after.size();
+            gd.seeded = true;
+            g_dsApplied++;
+        }
+    }
+
+    // ---------------------------------------------------------------- instance sync
+
+    void SendInstances()
+    {
+        std::vector<InstState> list = CollectInstances();
+        net::Writer w;
+        w.u32((uint32_t)list.size());
+        for (auto& s : list)
+        {
+            w.i32(s.id); w.i32(s.obj);
+            w.f64(s.x); w.f64(s.y); w.f64(s.sprite); w.f64(s.image); w.f64(s.xscale); w.f64(s.depth);
+        }
+        g_link.Send(net::MSG_INSTANCES, w.buf);
+        if (g_deepCopyOk)
+            SendVarDiffs(list);
+    }
+
+    void ApplyInstances(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        uint32_t count = r.u32();
+        std::unordered_set<int32_t> hostIds;
+        std::unordered_set<int32_t> mappedLocals;
+        std::vector<int32_t> requests;
+        int destroyed = 0;
+
+        for (uint32_t k = 0; k < count && r.ok(); k++)
+        {
+            InstState s;
+            s.id = r.i32(); s.obj = r.i32();
+            s.x = r.f64(); s.y = r.f64(); s.sprite = r.f64(); s.image = r.f64(); s.xscale = r.f64(); s.depth = r.f64();
+            if (!r.ok())
+                break;
+            hostIds.insert(s.id);
+
+            int32_t local = -1;
+            auto it = g_hostToLocal.find(s.id);
+            if (it != g_hostToLocal.end() && InstExists(it->second) && (int32_t)InstGet(it->second, "object_index") == s.obj)
+                local = it->second;
+            else if (InstExists(s.id) && (int32_t)InstGet(s.id, "object_index") == s.obj && !mappedLocals.count(s.id) &&
+                     !g_localToHost.count(s.id))
+                local = s.id; // both sides loaded the same save: ids usually line up
+            else
+            {
+                // Never create a bare instance: the game sets many variables right after creating one.
+                // Ask the host for a full copy and create it when that arrives.
+                DWORD t = GetTickCount();
+                auto p = g_pendingFull.find(s.id);
+                if (g_deepCopyOk && (p == g_pendingFull.end() || t - p->second > 3000))
+                {
+                    g_pendingFull[s.id] = t;
+                    requests.push_back(s.id);
+                }
+                continue;
+            }
+            MapSet(s.id, local);
+            mappedLocals.insert(local);
+
+            InstSet(local, "x", s.x);
+            InstSet(local, "y", s.y);
+            InstSet(local, "sprite_index", s.sprite);
+            InstSet(local, "image_index", s.image);
+            InstSet(local, "image_xscale", s.xscale);
+            g_instancesApplied++;
+        }
+
+        for (auto it = g_hostToLocal.begin(); it != g_hostToLocal.end();)
+        {
+            if (!hostIds.count(it->first) && !g_clientCreatePending.count(it->second))
+            {
+                if (InstExists(it->second))
+                {
+                    InstDestroy(it->second);
+                    destroyed++;
+                }
+                g_localToHost.erase(it->second);
+                it = g_hostToLocal.erase(it);
+            }
+            else
+                ++it;
+        }
+
+        if (g_cfg.clientDestroyExtra)
+        {
+            for (auto& local : CollectInstances())
+            {
+                if (mappedLocals.count(local.id) || g_clientCreatePending.count(local.id) || g_localToHost.count(local.id))
+                    continue;
+                if (g_preexisting.count(local.id) || g_mirrorCreated.count(local.id) || !local.buildable)
+                {
+                    // Left over from our own load, or spawned by our own (frozen) simulation: the host owns those.
+                    InstDestroy(local.id);
+                    destroyed++;
+                }
+                else if (g_deepCopyOk)
+                    SendClientCreate(local.id); // our player just built it
+            }
+        }
+
+        if (!requests.empty())
+        {
+            net::Writer w;
+            w.u32((uint32_t)requests.size());
+            for (int32_t id : requests)
+                w.i32(id);
+            g_link.Send(net::MSG_INST_REQUEST, w.buf);
+        }
+
+        if (!g_firstSnapshotApplied || !requests.empty() || destroyed)
+            Log("instances: host sent %u, requested %zu full copies, destroyed %d, mapped %zu\n",
+                count, requests.size(), destroyed, g_hostToLocal.size());
+        g_firstSnapshotApplied = true;
+    }
+
+    // ---------------------------------------------------------------- save transfer
+
+    void SendSave()
+    {
+        std::string path = SaveDir() + g_cfg.shareSave;
+        std::ifstream f(path, std::ios::binary);
+        if (!f)
+        {
+            Log("save: cannot open %s\n", path.c_str());
+            return;
+        }
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        net::Writer w;
+        w.str(g_cfg.shareSave);
+        w.u32((uint32_t)bytes.size());
+        w.raw(bytes.data(), bytes.size());
+        g_link.Send(net::MSG_SAVE_FILE, w.buf);
+        Log("save: sent %s (%zu bytes)\n", path.c_str(), bytes.size());
+    }
+
+    void ReceiveSave(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        std::string from = r.str();
+        uint32_t n = r.u32();
+        if (!r.ok() || data.size() < n)
+            return;
+        std::string dir = SaveDir();
+        std::string target = dir + g_cfg.receiveSaveAs;
+        if (GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            SYSTEMTIME t;
+            GetLocalTime(&t);
+            char bak[64];
+            snprintf(bak, sizeof(bak), ".backup-%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            MoveFileA(target.c_str(), (target + bak).c_str());
+            Log("save: existing %s backed up as %s%s\n", target.c_str(), g_cfg.receiveSaveAs.c_str(), bak);
+        }
+        std::ofstream f(target, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(data.data() + data.size() - n), n);
+        Log("save: received host's %s (%u bytes) -> %s. Load it from the menu, then press F8.\n", from.c_str(), n, target.c_str());
+    }
+
+    // ---------------------------------------------------------------- sync control
+
+    void SetSync(bool on, bool notifyPeer)
+    {
+        if (on == g_syncOn)
+            return;
+        g_syncOn = on;
+        g_globalCursor = 0;
+        if (on)
+        {
+            for (auto& gd : g_globalDs)
+            {
+                gd.lastHash = 0;
+                gd.lastLen = 0;
+                gd.seeded = false;
+                gd.engine = false;
+            }
+            if (g_cfg.isHost)
+            {
+                std::fill(g_globalLast.begin(), g_globalLast.end(), Value{}); // full resend
+                g_varCache.clear();
+            }
+            else
+            {
+                g_hostToLocal.clear();
+                g_localToHost.clear();
+                g_clientCreatePending.clear();
+                g_pendingFull.clear();
+                g_mirrorCreated.clear();
+                g_preexisting.clear();
+                g_firstSnapshotApplied = false;
+                for (auto& s : CollectInstances())
+                    g_preexisting.insert(s.id);
+                std::fill(g_globalSeeded.begin(), g_globalSeeded.end(), false);
+                std::fill(g_globalEngine.begin(), g_globalEngine.end(), false);
+            }
+        }
+        Log("sync %s\n", on ? "ON" : "OFF");
+        if (notifyPeer)
+        {
+            net::Writer w;
+            w.u8(on ? 1 : 0);
+            g_link.Send(net::MSG_SYNC_STATE, w.buf);
+        }
+    }
+
+    void HandleMessages()
+    {
+        net::Message m;
+        while (g_link.Poll(m))
+        {
+            switch (m.type)
+            {
+            case net::MSG_HELLO:
+            {
+                net::Reader r(m.data);
+                Log("peer hello: %s\n", r.str().c_str());
+                break;
+            }
+            case net::MSG_IN_GAME:
+                g_peerInGame = !m.data.empty() && m.data[0] != 0;
+                Log("peer is %s\n", g_peerInGame ? "in a loaded game" : "in the menu");
+                break;
+            case net::MSG_SYNC_STATE:
+                SetSync(!m.data.empty() && m.data[0] != 0, false);
+                break;
+            case net::MSG_GLOBALS:
+                if (!g_cfg.isHost && g_syncOn) ApplyGlobals(m.data);
+                break;
+            case net::MSG_CLIENT_GLOBALS:
+                if (g_cfg.isHost && g_syncOn) ApplyGlobals(m.data);
+                break;
+            case net::MSG_INSTANCES:
+                if (!g_cfg.isHost && g_syncOn) ApplyInstances(m.data);
+                break;
+            case net::MSG_SAVE_FILE:
+                if (!g_cfg.isHost) ReceiveSave(m.data);
+                break;
+            case net::MSG_INST_REQUEST:
+                if (g_cfg.isHost && g_syncOn && g_deepCopyOk)
+                {
+                    net::Reader r(m.data);
+                    uint32_t n = r.u32();
+                    for (uint32_t k = 0; k < n && r.ok(); k++)
+                        SendInstanceFull(r.i32());
+                }
+                break;
+            case net::MSG_INST_FULL:
+                if (!g_cfg.isHost && g_syncOn) ApplyInstanceFull(m.data);
+                break;
+            case net::MSG_INST_VARS:
+                if (!g_cfg.isHost && g_syncOn) ApplyVarDiffs(m.data);
+                break;
+            case net::MSG_CLIENT_CREATE:
+                if (g_cfg.isHost && g_syncOn && g_deepCopyOk) ApplyClientCreate(m.data);
+                break;
+            case net::MSG_CREATE_ACK:
+                if (!g_cfg.isHost && g_syncOn) ApplyCreateAck(m.data);
+                break;
+            case net::MSG_DS_GLOBALS:
+                if (g_syncOn && g_deepCopyOk) ApplyGlobalDs(m.data);
+                break;
+            }
+        }
+    }
+
+    bool KeyPressed(int vk)
+    {
+        static bool down[256];
+        SHORT state = GetAsyncKeyState(vk);
+        bool now = (state & 0x8000) != 0 || (state & 1) != 0; // bit 0: pressed since last poll (short taps)
+        bool fg = false;
+        HWND f = GetForegroundWindow();
+        DWORD pid = 0;
+        if (f) GetWindowThreadProcessId(f, &pid);
+        fg = pid == GetCurrentProcessId();
+        bool pressed = now && !down[vk] && fg;
+        down[vk] = now;
+        return pressed;
+    }
+
+    void UpdateTitle()
+    {
+        if (!g_gameWnd)
+        {
+            HWND f = GetForegroundWindow();
+            DWORD pid = 0;
+            if (f) GetWindowThreadProcessId(f, &pid);
+            if (pid == GetCurrentProcessId())
+                g_gameWnd = f;
+            else
+                return;
+        }
+        char t[256];
+        snprintf(t, sizeof(t), "Honey, I Joined a Cult  [COOP %s | %s | sync %s]  F8 sync  %s",
+            g_cfg.isHost ? "HOST" : "CLIENTE",
+            g_link.Connected() ? "conectado" : (g_cfg.isHost ? "esperando cliente" : "conectando..."),
+            g_syncOn ? "ON" : "OFF",
+            g_cfg.isHost ? "F7 enviar partida" : "");
+        if (g_lastTitle != t)
+        {
+            g_lastTitle = t;
+            SetWindowTextA(g_gameWnd, t);
+        }
+    }
+
+    void Tick()
+    {
+        if (!g_apiReady)
+        {
+            if (gm::FunctionCount() < 2000)
+                return;
+            g_apiReady = g_api.Resolve();
+            Log("api resolve with %d functions: %s\n", gm::FunctionCount(), g_apiReady ? "ok" : "MISSING FUNCTIONS");
+            if (!g_apiReady)
+                return;
+            g_deepCopyOk = g_api.ResolveDeepCopy();
+            Log("deep-copy api (variable_instance_get_names, array_get, ds_*_read/write): %s\n", g_deepCopyOk ? "ok" : "MISSING");
+        }
+
+        DWORD now = GetTickCount();
+
+        // Assets are only usable once the game has started running its own code; its globals appearing
+        // is the signal (asset_get_index crashes if called right after the functions get registered).
+        static bool gameStarted = false;
+        static DWORD apiReadyAt = now;
+        static DWORD lastStartCheck = 0;
+        if (!gameStarted)
+        {
+            if (now - apiReadyAt < 3000 || now - lastStartCheck < 1000)
+                return;
+            lastStartCheck = now;
+            if (!GuardedGameReady())
+                return;
+            gameStarted = true;
+            Log("game started (global.day exists), resolving instance parents\n");
+            for (auto& name : g_cfg.instanceParents)
+            {
+                Log("asset_get_index(%s)...\n", name.c_str());
+                int idx = AssetIndex(name);
+                Log("instance parent %s -> %d\n", name.c_str(), idx);
+                if (idx >= 0)
+                {
+                    g_parentObjs.push_back(idx);
+                    g_parentBuildable.push_back(name.find("npc") == std::string::npos && name.find("Npc") == std::string::npos);
+                }
+            }
+            g_timerObj = AssetIndex("obj_timer");
+            g_loadObj = AssetIndex("cont_load");
+            g_loaderParentObj = AssetIndex("cont_loader_parent");
+            Log("in-game markers: obj_timer -> %d, cont_load -> %d, cont_loader_parent -> %d\n",
+                g_timerObj, g_loadObj, g_loaderParentObj);
+            // Aurie's debug console would sit on top of the game for the players: hide it.
+            if (HWND console = GetConsoleWindow())
+                ShowWindow(console, SW_HIDE);
+        }
+        static bool wasConnected = false;
+        bool connectedNow = g_link.Connected();
+        if (connectedNow && !wasConnected)
+        {
+            net::Writer w;
+            w.str(g_cfg.isHost ? "host" : "client");
+            g_link.Send(net::MSG_HELLO, w.buf);
+            g_peerInGame = false;
+            g_reportedInGame = -1;
+        }
+        wasConnected = connectedNow;
+
+        // Auto sync: on while both sides have a save loaded, off when either goes back to the menu.
+        // (Starting in the menu would make the client treat its whole loaded save as new builds.)
+        static DWORD lastInGameCheck = 0;
+        if (connectedNow && now - lastInGameCheck > 500)
+        {
+            lastInGameCheck = now;
+            bool inGame = InGame();
+            if (!g_cfg.isHost && (int)inGame != g_reportedInGame)
+            {
+                g_reportedInGame = inGame;
+                net::Writer w;
+                w.u8(inGame ? 1 : 0);
+                g_link.Send(net::MSG_IN_GAME, w.buf);
+                Log("client: %s\n", inGame ? "save loaded, ready to sync" : "in the menu");
+            }
+            if (g_cfg.isHost && g_cfg.autoSync)
+            {
+                bool want = inGame && g_peerInGame;
+                if (want != g_syncOn)
+                    SetSync(want, true);
+            }
+        }
+
+        if (KeyPressed(VK_F8))
+            SetSync(!g_syncOn, true);
+        if (g_cfg.isHost && KeyPressed(VK_F7) && g_link.Connected())
+            SendSave();
+
+        HandleMessages();
+
+        if (now - g_lastStatusTick > 500)
+        {
+            g_lastStatusTick = now;
+            UpdateTitle();
+        }
+
+        if (!g_syncOn || !g_link.Connected())
+            return;
+
+        if (!g_cfg.isHost && g_cfg.clientFreeze)
+            WriteGlobal("gameSpeed", Value{ true, false, 0.0, {} });
+
+        if (g_cfg.isHost && g_cfg.syncGlobals && now - g_lastGlobalsTick >= (DWORD)g_cfg.globalsIntervalMs)
+        {
+            g_lastGlobalsTick = now;
+            ScanGlobals();
+            if (g_deepCopyOk)
+                ScanGlobalDs();
+        }
+        if (!g_cfg.isHost && g_cfg.syncGlobals)
+            ClientTrackInput();
+        if (g_cfg.isHost && g_cfg.syncInstances && now - g_lastInstancesTick >= (DWORD)g_cfg.instancesIntervalMs)
+        {
+            g_lastInstancesTick = now;
+            SendInstances();
+        }
+
+        static DWORD lastStats = 0;
+        if (now - lastStats > 10000)
+        {
+            lastStats = now;
+            Log("stats: globals sent %d applied %d | ds sent %d applied %d | instance moves %d | var changes sent %d applied %d\n",
+                g_globalsSent, g_globalsApplied, g_dsSent, g_dsApplied, g_instancesApplied, g_varUpdatesSent, g_varUpdatesApplied);
+        }
+    }
+
+    // ---------------------------------------------------------------- hooking
+
+    typedef BOOL(WINAPI* PFN_PeekMessageW)(LPMSG, HWND, UINT, UINT, UINT);
+    PFN_PeekMessageW g_origPeek = nullptr;
+
+    BOOL WINAPI HookPeekMessageW(LPMSG msg, HWND hwnd, UINT fmin, UINT fmax, UINT remove)
+    {
+        static bool inTick = false;
+        if (GetCurrentThreadId() == g_mainTid && !inTick)
+        {
+            inTick = true;
+            Tick();
+            Crumb("game code (outside the mod)");
+            inTick = false;
+        }
+        return g_origPeek(msg, hwnd, fmin, fmax, remove);
+    }
+
+    bool HookIat(HMODULE mod, const char* dll, const char* func, void* hook, void** orig)
+    {
+        auto base = reinterpret_cast<char*>(mod);
+        auto nt = reinterpret_cast<PIMAGE_NT_HEADERS>(base + reinterpret_cast<PIMAGE_DOS_HEADER>(base)->e_lfanew);
+        auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        for (auto imp = reinterpret_cast<PIMAGE_IMPORT_DESCRIPTOR>(base + dir.VirtualAddress); imp->Name; imp++)
+        {
+            if (_stricmp(base + imp->Name, dll) != 0)
+                continue;
+            auto names = reinterpret_cast<PIMAGE_THUNK_DATA>(base + imp->OriginalFirstThunk);
+            auto iat = reinterpret_cast<PIMAGE_THUNK_DATA>(base + imp->FirstThunk);
+            for (; names->u1.AddressOfData; names++, iat++)
+            {
+                if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+                    continue;
+                auto ibn = reinterpret_cast<PIMAGE_IMPORT_BY_NAME>(base + names->u1.AddressOfData);
+                if (strcmp(reinterpret_cast<const char*>(ibn->Name), func) != 0)
+                    continue;
+                DWORD old;
+                VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+                *orig = reinterpret_cast<void*>(iat->u1.Function);
+                iat->u1.Function = reinterpret_cast<DWORD>(hook);
+                VirtualProtect(&iat->u1.Function, sizeof(void*), old, &old);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    DWORD FindMainThreadId()
+    {
+        DWORD pid = GetCurrentProcessId(), best = 0;
+        ULONGLONG bestTime = ~0ULL;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te{ sizeof(te) };
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+        {
+            if (te.th32OwnerProcessID != pid)
+                continue;
+            HANDLE th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+            if (!th)
+                continue;
+            FILETIME c, e, k, u;
+            if (GetThreadTimes(th, &c, &e, &k, &u))
+            {
+                ULONGLONG t = (ULONGLONG(c.dwHighDateTime) << 32) | c.dwLowDateTime;
+                if (t < bestTime) { bestTime = t; best = te.th32ThreadID; }
+            }
+            CloseHandle(th);
+        }
+        CloseHandle(snap);
+        return best;
+    }
+
+    void Init(HINSTANCE self)
+    {
+        InitializeCriticalSection(&g_logLock);
+        char path[MAX_PATH];
+        GetModuleFileNameA(self, path, MAX_PATH);
+        g_dir = path;
+        g_dir = g_dir.substr(0, g_dir.find_last_of("\\/") + 1) + "honeycoop\\";
+        CreateDirectoryA(g_dir.c_str(), nullptr);
+        g_logFile = CreateFileA((g_dir + "honeycoop.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+        LoadConfig();
+        Log("HoneyCoop starting: role=%s host_ip=%s port=%u client_freeze=%d\n",
+            g_cfg.isHost ? "host" : "client", g_cfg.hostIp.c_str(), g_cfg.port, (int)g_cfg.clientFreeze);
+        LoadHandleTypes();
+        LoadGlobalNames();
+
+        AddVectoredExceptionHandler(0, CrashLogger);
+        char why[160];
+        bool located = gm::LocateFunctionTable(why, sizeof(why));
+        Log("function table: %s (%s)\n", located ? "located by pattern" : "NOT located, using built-in addresses", why);
+        g_mainTid = FindMainThreadId();
+        bool hooked = HookIat(GetModuleHandleW(nullptr), "USER32.dll", "PeekMessageW",
+            reinterpret_cast<void*>(HookPeekMessageW), reinterpret_cast<void**>(&g_origPeek));
+        Log("main thread %lu, PeekMessageW hook %s\n", g_mainTid, hooked ? "ok" : "FAILED");
+
+        if (!g_link.Start(g_cfg.isHost, g_cfg.hostIp, g_cfg.port, &Log))
+            Log("network start FAILED\n");
+    }
+}
+
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        Init(self);
+    }
+    return TRUE;
+}
