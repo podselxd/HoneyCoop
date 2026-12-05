@@ -27,6 +27,7 @@ namespace net
         MSG_CREATE_ACK = 11,      // host -> client: your instance is my instance #id
         MSG_DS_GLOBALS = 12,      // either way: contents of global ds_list/map/grid structures
         MSG_IN_GAME = 13,         // client -> host: 1 = a save is loaded and running, 0 = back in the menu
+        MSG_CLIENT_INST_VARS = 14,// client -> host: instance variables the client player changed
     };
 
     struct Message

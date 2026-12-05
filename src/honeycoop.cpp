@@ -877,6 +877,12 @@ namespace
 
     std::unordered_map<int32_t, DWORD> g_pendingFull; // client: host id -> when requested
 
+    // Client: last value of each instance variable as the host sent it (by our instance id), and variable
+    // names seen changing with nobody acting (the client's own engine) — those are never reported.
+    std::unordered_map<int32_t, std::unordered_map<std::string, std::string>> g_clientVarKnown;
+    std::unordered_set<std::string> g_engineVarNames;
+    void RememberClientVars(int32_t local, const std::vector<VarEntry>& es);
+
     // Client: create the mirror of a host instance with all its variables set before any of its events run.
     void ApplyInstanceFull(const std::vector<uint8_t>& data)
     {
@@ -895,6 +901,7 @@ namespace
             return;
         TranslateEntries(es, +1);
         int structs = ApplyEntries(local, es);
+        RememberClientVars(local, es);
         MapSet(hostId, local);
         g_mirrorCreated.insert(local);
         Log("instances: created mirror of host #%d (obj %d) as #%d with %zu vars (%d ds structures)\n",
@@ -913,6 +920,57 @@ namespace
         if (e.type == VT_REAL) k.append(reinterpret_cast<const char*>(&e.num), 8);
         else k += e.str;
         return k;
+    }
+
+    void RememberClientVars(int32_t local, const std::vector<VarEntry>& es)
+    {
+        auto& known = g_clientVarKnown[local];
+        for (auto& e : es)
+            known[e.name] = EntryKey(e);
+    }
+
+    // Client: compare one of our mapped instances with what the host last told us. Returns the variables
+    // that differ and aren't engine-owned, and records the new values as known.
+    std::vector<VarEntry> ClientChangedVars(int32_t local)
+    {
+        std::vector<VarEntry> changed;
+        auto kit = g_clientVarKnown.find(local);
+        if (kit == g_clientVarKnown.end() || !InstExists(local))
+            return changed;
+        for (auto& e : DumpVars(local))
+        {
+            if (g_engineVarNames.count(e.name))
+                continue;
+            auto k = kit->second.find(e.name);
+            if (k == kit->second.end())
+                continue; // no baseline from the host yet
+            std::string key = EntryKey(e);
+            if (k->second == key)
+                continue;
+            k->second = std::move(key);
+            changed.push_back(std::move(e));
+        }
+        return changed;
+    }
+
+    // Host: the client player changed these variables on one of our instances.
+    void ApplyClientInstanceVars(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        int32_t id = r.i32();
+        std::vector<VarEntry> es;
+        if (!r.ok() || !ReadEntries(r, es) || !InstExists(id))
+            return;
+        ApplyEntries(id, es);
+        auto& cache = g_varCache[id];
+        std::string names;
+        for (auto& e : es)
+        {
+            cache[e.name] = EntryKey(e); // already on the client: don't echo it back
+            if (names.size() < 300)
+                names += (names.empty() ? "" : ", ") + e.name;
+        }
+        Log("client action on #%d: %zu vars (%s)\n", id, es.size(), names.c_str());
     }
 
     void SendVarDiffs(const std::vector<InstState>& list)
@@ -963,6 +1021,7 @@ namespace
             return;
         TranslateEntries(es, +1);
         ApplyEntries(it->second, es);
+        RememberClientVars(it->second, es);
         g_varUpdatesApplied += (int)es.size();
     }
 
@@ -1074,9 +1133,10 @@ namespace
     struct ActionScan
     {
         bool active = false;
-        size_t gi = 0, di = 0;
+        size_t gi = 0, di = 0, ii = 0;
         net::Writer gw, dw;
         uint32_t gcount = 0, dcount = 0;
+        std::vector<std::pair<int32_t, int32_t>> insts; // (host id, our id)
     } g_scan;
 
     void ClientStartActionScan()
@@ -1085,6 +1145,8 @@ namespace
         g_scan.active = true;
         g_scan.gw.u32(0);
         g_scan.dw.u32(0);
+        for (auto& m : g_hostToLocal)
+            g_scan.insts.push_back(m);
     }
 
     void ClientStepActionScan()
@@ -1128,7 +1190,25 @@ namespace
             g_scan.dcount++;
             Log("client action: global ds %s (%zu bytes)\n", gd.name.c_str(), blob.size());
         }
-        if (g_scan.gi < g_globalNames.size() || g_scan.di < g_globalDs.size())
+        size_t iEnd = std::min(g_scan.ii + 4, g_scan.insts.size());
+        for (; g_scan.ii < iEnd; g_scan.ii++)
+        {
+            auto [hostId, local] = g_scan.insts[g_scan.ii];
+            std::vector<VarEntry> changed = ClientChangedVars(local);
+            if (changed.empty())
+                continue;
+            std::string names;
+            for (auto& e : changed)
+                if (names.size() < 300)
+                    names += (names.empty() ? "" : ", ") + e.name;
+            Log("client action on host #%d: %zu vars (%s)\n", hostId, changed.size(), names.c_str());
+            TranslateEntries(changed, -1);
+            net::Writer w;
+            w.i32(hostId);
+            WriteEntries(w, changed);
+            g_link.Send(net::MSG_CLIENT_INST_VARS, w.buf);
+        }
+        if (g_scan.gi < g_globalNames.size() || g_scan.di < g_globalDs.size() || g_scan.ii < g_scan.insts.size())
             return;
         if (g_scan.gcount)
         {
@@ -1184,6 +1264,23 @@ namespace
             gd.engine = true;
             if (learned++ < 200)
                 Log("client: global ds '%s' changes on its own, treated as engine state\n", gd.name.c_str());
+        }
+
+        // One mapped instance per tick: variables that drift from the host's values with nobody acting.
+        static std::vector<int32_t> order;
+        static size_t cursor = 0;
+        if (cursor >= order.size())
+        {
+            order.clear();
+            for (auto& m : g_hostToLocal)
+                order.push_back(m.second);
+            cursor = 0;
+        }
+        if (cursor < order.size())
+        {
+            for (auto& e : ClientChangedVars(order[cursor++]))
+                if (g_engineVarNames.insert(e.name).second && learned++ < 400)
+                    Log("client: instance var '%s' changes on its own, treated as engine state\n", e.name.c_str());
         }
     }
 
@@ -1457,6 +1554,8 @@ namespace
             {
                 g_hostToLocal.clear();
                 g_localToHost.clear();
+                g_clientVarKnown.clear();
+                g_engineVarNames.clear();
                 g_clientCreatePending.clear();
                 g_pendingFull.clear();
                 g_mirrorCreated.clear();
@@ -1517,6 +1616,9 @@ namespace
                     for (uint32_t k = 0; k < n && r.ok(); k++)
                         SendInstanceFull(r.i32());
                 }
+                break;
+            case net::MSG_CLIENT_INST_VARS:
+                if (g_cfg.isHost && g_syncOn && g_deepCopyOk) ApplyClientInstanceVars(m.data);
                 break;
             case net::MSG_INST_FULL:
                 if (!g_cfg.isHost && g_syncOn) ApplyInstanceFull(m.data);
