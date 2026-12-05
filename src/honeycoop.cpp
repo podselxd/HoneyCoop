@@ -1683,8 +1683,8 @@ namespace
                     g_cursorSpriteAsset, g_cursorElem, id.kind());
             if (g_cursorElem < 0)
                 return;
-            // GameMaker colours are BGR: guest's cursor blue, host's orange.
-            double colour = g_cfg.isHost ? 16711680.0 /* c_blue: the guest */ : 4235519.0 /* c_orange: the host */;
+            // GameMaker colours are BGR: the guest's cursor light blue (RGB 120,200,255), the host's orange.
+            double colour = g_cfg.isHost ? 16769144.0 /* guest: light blue */ : 4235519.0 /* host: c_orange */;
             RValue bargs[2] = { gm::Real(g_cursorElem), gm::Real(colour) };
             gm::Call(g_cur.layer_sprite_blend, 2, bargs);
         }
@@ -2015,8 +2015,23 @@ namespace
             g_timerObj = AssetIndex("obj_timer");
             g_loadObj = AssetIndex("cont_load");
             g_loaderParentObj = AssetIndex("cont_loader_parent");
-            g_cursorSpriteAsset = AssetIndex("spr_mouseCursor_standard");
             ResolveCursorApi();
+            // Our own light, outlined arrow (honeycoop\cursor.png) so the tint gives the true colour; the game's
+            // cursor is yellow and any tint on it turns dark or green. Falls back to the game's sprite.
+            if (gm::TRoutine sprite_add = gm::Find("sprite_add"))
+            {
+                std::string png = g_dir + "cursor.png";
+                if (GetFileAttributesA(png.c_str()) != INVALID_FILE_ATTRIBUTES)
+                {
+                    RValue args[6] = { gm::PersistentString(png), gm::Real(1), gm::Real(0), gm::Real(0), gm::Real(2), gm::Real(2) };
+                    RValue spr = gm::Call(sprite_add, 6, args);
+                    if (spr.isNumber() && spr.asNumber() >= 0)
+                        g_cursorSpriteAsset = (int)spr.asNumber();
+                }
+            }
+            if (g_cursorSpriteAsset < 0)
+                g_cursorSpriteAsset = AssetIndex("spr_mouseCursor_standard");
+            Log("cursor sprite: %d\n", g_cursorSpriteAsset);
             if (g_cursorSpriteAsset < 0)
                 g_cur.ok = false;
             Log("in-game markers: obj_timer -> %d, cont_load -> %d, cont_loader_parent -> %d\n",

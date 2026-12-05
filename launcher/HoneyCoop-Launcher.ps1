@@ -134,6 +134,7 @@ function Install-Or-Update([System.Windows.Forms.Label]$status) {
     Copy-Item (Join-Path $Files 'globals.txt') $CfgDir -Force
     Copy-Item (Join-Path $Files 'handles.txt') $CfgDir -Force
     Copy-Item (Join-Path $Files 'engine_globals.txt') $CfgDir -Force
+    Copy-Item (Join-Path $Files 'cursor.png') $CfgDir -Force
 }
 
 function Write-Config([bool]$isHost, [string]$ip) {
