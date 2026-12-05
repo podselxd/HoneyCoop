@@ -244,6 +244,25 @@ $play.Location = '385,350'; $play.Size = New-Object System.Drawing.Size(100, 32)
 $form.Controls.Add($play)
 $form.AcceptButton = $play
 
+# Invite: copies a ready-to-paste message with the best IP (VPN first) for the host to send.
+$invite = New-Object System.Windows.Forms.Button
+$invite.Text = 'Invitar (copiar mi IP)'
+$invite.Location = '20,350'; $invite.Size = New-Object System.Drawing.Size(190, 32)
+$form.Controls.Add($invite)
+$invite.Add_Click({
+    $ips = @(Get-MyIPs | ForEach-Object { ($_ -split ' ')[0] })
+    $best = $ips | Where-Object { $_ -like '26.*' } | Select-Object -First 1
+    if (-not $best) { $best = $ips | Where-Object { $_ -like '100.*' } | Select-Object -First 1 }
+    if (-not $best) { $best = $ips | Select-Object -First 1 }
+    if (-not $best) {
+        [System.Windows.Forms.MessageBox]::Show('No encontré ninguna IP de red.', 'HoneyCoop', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $msg = "¡Únete a mi secta en Honey, I Joined a Cult! Abre HoneyCoop, elige «Unirme a la partida de otra persona» y escribe esta IP: $best`r`nDescarga: https://github.com/podselxd/HoneyCoop/releases/latest"
+    [System.Windows.Forms.Clipboard]::SetText($msg)
+    $status.Text = "Invitación copiada (IP $best): pégala en el chat con Ctrl+V."
+})
+
 $hostHelp = @(
     'Como anfitrión:',
     '1. Pásale a tu compañera una de estas IPs (la de Radmin VPN o Tailscale si las usan):',
@@ -265,6 +284,7 @@ $joinHelp = @(
 )
 $update = {
     $ipBox.Enabled = $rbJoin.Checked
+    $invite.Visible = $rbHost.Checked
     $info.Lines = if ($rbHost.Checked) { $hostHelp } else { $joinHelp }
 }
 $rbHost.Add_CheckedChanged($update)

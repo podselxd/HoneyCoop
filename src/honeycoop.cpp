@@ -108,7 +108,8 @@ namespace
         g_cfg.instanceParents = { "obj_allNpcParent", "obj_roomCollisionParent" };
         g_cfg.globalExclude = { "cam", "view", "mouse", "zoom", "gui", "menu", "hover", "select", "click",
             "button", "scroll", "drag", "key_", "gamespeed", "save", "load", "tooltip", "cursor", "window",
-            "screen", "display", "fullscreen", "volume", "music", "sound", "audio", "language", "setting", "version" };
+            "screen", "display", "fullscreen", "volume", "music", "sound", "audio", "language", "setting", "version",
+            "spr_", "surf" }; // runtime sprites/surfaces (e.g. spr_pictureLeader) only exist in the process that made them
 
         std::ifstream f(g_dir + "honeycoop.ini");
         std::string line;
