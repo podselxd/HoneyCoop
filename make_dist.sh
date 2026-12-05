@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 VERSION=$(tr -d ' \r\n' < VERSION)
 B="/c/Users/Pioam/AppData/Local/Microsoft/WinGet/Packages/MartinStorsjo.LLVM-MinGW.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/llvm-mingw-20261117-ucrt-x86_64"
 sh build.sh
+"$B/bin/i686-w64-mingw32-clang++.exe" -O2 -shared -static -static-libgcc -static-libstdc++ src/proxy/proxy.cpp src/proxy/version.def -o out/version.dll
 
 P=dist/payload
 rm -rf dist
@@ -13,10 +14,7 @@ mkdir -p "$P/files"
 printf '\357\273\277' > "$P/HoneyCoop-Launcher.ps1"
 cat launcher/HoneyCoop-Launcher.ps1 >> "$P/HoneyCoop-Launcher.ps1"
 cp launcher/art/logo.ico launcher/art/logo.png "$P/"
-cp out/honeycoop.dll data/globals.txt data/handles.txt data/engine_globals.txt data/cursor.png data/leader_look_vars.txt "$P/files/"
-cp ../AurieCore-x86-ORIGINAL-backup.dll "$P/files/AurieCore-x86.dll"
-cp ../HoneyCultTest/AurieDeploy32.exe "$P/files/"
-cp "$B/i686-w64-mingw32/bin/libc++.dll" "$B/i686-w64-mingw32/bin/libunwind.dll" "$P/files/"
+cp out/honeycoop.dll out/version.dll data/globals.txt data/handles.txt data/engine_globals.txt data/cursor.png data/leader_look_vars.txt "$P/files/"
 powershell -NoProfile -Command "Compress-Archive -Path 'dist/payload/*' -DestinationPath 'dist/payload.zip' -Force"
 
 (cd launcher/exe && "$B/bin/x86_64-w64-mingw32-windres.exe" icon.rc -O coff -o ../../dist/icon.o)

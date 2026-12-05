@@ -127,27 +127,31 @@ function Install-Or-Update([System.Windows.Forms.Label]$status) {
     $src = Find-SteamGame
     if (-not $src) { throw "No encontré 'Honey, I Joined a Cult' en tu Steam. ¿Está instalado?" }
     $srcExe = Join-Path $src 'Honey, I Joined a Cult.exe'
-    $stamp = "$srcExe|$((Get-Item $srcExe).Length)|$((Get-Item $srcExe).LastWriteTimeUtc.Ticks)"
-    $needCopy = -not (Test-Path $GameExe) -or -not (Test-Path $Marker) -or ((Get-Content $Marker -Raw).Trim() -ne $stamp)
+    # 'proxy2' marks installs that load the mod through our version.dll (no Aurie, original exe).
+    $stamp = "proxy2|$srcExe|$((Get-Item $srcExe).Length)|$((Get-Item $srcExe).LastWriteTimeUtc.Ticks)"
+    $fresh = -not (Test-Path (Join-Path $GameDir 'data.win'))
+    $needExe = $fresh -or -not (Test-Path $GameExe) -or -not (Test-Path $Marker) -or ((Get-Content $Marker -Raw).Trim() -ne $stamp)
 
-    if ($needCopy) {
+    if ($fresh) {
         $status.Text = 'Copiando el juego (solo la primera vez, ~550 MB)...'; [System.Windows.Forms.Application]::DoEvents()
         New-Item -ItemType Directory -Force -Path $GameDir | Out-Null
         Invoke-Hidden 'robocopy.exe' @($src, $GameDir, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD', 'mods') | Out-Null
+    }
+    if ($needExe) {
+        $status.Text = 'Preparando el juego...'; [System.Windows.Forms.Application]::DoEvents()
         Set-Content -Path (Join-Path $GameDir 'steam_appid.txt') -Value $AppId -Encoding ascii -NoNewline
-        Copy-Item (Join-Path $Files 'AurieCore-x86.dll') $GameDir -Force
-
-        $status.Text = 'Aplicando el parche...'; [System.Windows.Forms.Application]::DoEvents()
-        Copy-Item $srcExe $GameExe -Force
-        $env:PATH = "$Files;$env:PATH"   # AurieDeploy32 needs libc++.dll / libunwind.dll from here
-        $out = Invoke-Hidden (Join-Path $Files 'AurieDeploy32.exe') @($GameExe, (Join-Path $GameDir 'AurieCore-x86.dll'), 'install')
-        if ($out -notmatch 'File saved successfully') { throw "El parche falló:`n$out" }
+        Copy-Item $srcExe $GameExe -Force          # original, unpatched exe
+        Remove-Item (Join-Path $GameDir 'AurieCore-x86.dll') -Force -ErrorAction SilentlyContinue
+        Remove-Item (Join-Path $GameDir 'mods\aurie') -Recurse -Force -ErrorAction SilentlyContinue
         Set-Content -Path $Marker -Value $stamp -Encoding utf8
     }
+    # The game loads version.dll from its folder: ours forwards to the system one and loads the mod.
+    Copy-Item (Join-Path $env:WINDIR 'SysWOW64\version.dll') (Join-Path $GameDir 'version_orig.dll') -Force
+    Copy-Item (Join-Path $Files 'version.dll') $GameDir -Force
 
     $status.Text = 'Instalando el mod...'; [System.Windows.Forms.Application]::DoEvents()
     New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $GameDir 'mods\aurie') | Out-Null
+    New-Item -ItemType Directory -Force -Path $ModDir | Out-Null
     Copy-Item (Join-Path $Files 'honeycoop.dll') $ModDir -Force
     Copy-Item (Join-Path $Files 'globals.txt') $CfgDir -Force
     Copy-Item (Join-Path $Files 'handles.txt') $CfgDir -Force
@@ -176,7 +180,17 @@ function Write-Config([bool]$isHost, [string]$ip) {
 }
 
 function Start-SteamIfNeeded([System.Windows.Forms.Label]$status) {
-    if (Get-Process steam -ErrorAction SilentlyContinue) { return }
+    $running = Get-Process steam -ErrorAction SilentlyContinue
+    if ($running) {
+        # The game (outside Steam's own launch) finds Steam through this registry pid. If Steam didn't
+        # refresh it (seen after Windows restarts), the game closes at once: tell the player.
+        $regPid = (Get-ItemProperty 'HKCU:\Software\Valve\Steam\ActiveProcess' -ErrorAction SilentlyContinue).pid
+        if ($regPid -and -not ($running | Where-Object { $_.Id -eq $regPid })) {
+            # Steam left a stale pid (seen after Windows restarts): point it at the running Steam, as Steam would.
+            Set-ItemProperty 'HKCU:\Software\Valve\Steam\ActiveProcess' -Name pid -Value ($running | Select-Object -First 1).Id -Type DWord
+        }
+        return
+    }
     $steamExe = Get-SteamExe
     if (-not $steamExe) { throw 'No encontré Steam. Ábrelo y vuelve a intentar.' }
     $status.Text = 'Abriendo Steam...'; [System.Windows.Forms.Application]::DoEvents()
