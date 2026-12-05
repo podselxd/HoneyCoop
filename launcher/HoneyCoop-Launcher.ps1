@@ -195,59 +195,110 @@ if ($Headless) {
 
 # ------------------------------------------------------------------ window
 
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$cBg     = [System.Drawing.Color]::FromArgb(28, 24, 34)
+$cPanel  = [System.Drawing.Color]::FromArgb(40, 34, 48)
+$cCard   = [System.Drawing.Color]::FromArgb(52, 44, 62)
+$cHoney  = [System.Drawing.Color]::FromArgb(245, 168, 30)
+$cHoneyD = [System.Drawing.Color]::FromArgb(200, 130, 15)
+$cText   = [System.Drawing.Color]::FromArgb(240, 234, 245)
+$cMuted  = [System.Drawing.Color]::FromArgb(170, 160, 185)
+$cDark   = [System.Drawing.Color]::FromArgb(30, 20, 10)
+function New-Font([float]$size, [System.Drawing.FontStyle]$style = 'Regular') { New-Object System.Drawing.Font('Segoe UI', $size, $style) }
+$logoIco = Join-Path $Here 'logo.ico'
+$logoPng = Join-Path $Here 'logo.png'
+
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "HoneyCoop $Version - Honey, I Joined a Cult cooperativo"
-$form.Size = New-Object System.Drawing.Size(520, 430)
+$form.Text = "HoneyCoop $Version"
+$form.ClientSize = New-Object System.Drawing.Size(560, 560)
 $form.StartPosition = 'CenterScreen'
-$form.FormBorderStyle = 'FixedDialog'
+$form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
-$font = New-Object System.Drawing.Font('Segoe UI', 10)
-$form.Font = $font
+$form.BackColor = $cBg; $form.ForeColor = $cText
+$form.Font = New-Font 10
+if (Test-Path $logoIco) { $form.Icon = New-Object System.Drawing.Icon($logoIco) }
 
+# header
+$header = New-Object System.Windows.Forms.Panel
+$header.Location = '0,0'; $header.Size = New-Object System.Drawing.Size(560, 110); $header.BackColor = $cPanel
+$form.Controls.Add($header)
+if (Test-Path $logoPng) {
+    $pic = New-Object System.Windows.Forms.PictureBox
+    $pic.Image = [System.Drawing.Image]::FromFile($logoPng)
+    $pic.SizeMode = 'Zoom'; $pic.Location = '20,13'; $pic.Size = New-Object System.Drawing.Size(84, 84)
+    $header.Controls.Add($pic)
+}
 $title = New-Object System.Windows.Forms.Label
-$title.Text = 'Una sola secta, dos jugadores'
-$title.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
-$title.Location = '20,15'; $title.AutoSize = $true
-$form.Controls.Add($title)
+$title.Text = 'HoneyCoop'; $title.Font = New-Font 24 'Bold'; $title.ForeColor = $cHoney
+$title.Location = '115,16'; $title.AutoSize = $true
+$header.Controls.Add($title)
+$sub = New-Object System.Windows.Forms.Label
+$sub.Text = 'Honey, I Joined a Cult  ·  una sola secta, dos jugadores'
+$sub.Font = New-Font 10; $sub.ForeColor = $cMuted; $sub.Location = '119,62'; $sub.AutoSize = $true
+$header.Controls.Add($sub)
+$ver = New-Object System.Windows.Forms.Label
+$ver.Text = "v$Version"; $ver.Font = New-Font 9; $ver.ForeColor = $cMuted
+$ver.Location = '500,10'; $ver.AutoSize = $true
+$header.Controls.Add($ver)
+$bar = New-Object System.Windows.Forms.Panel
+$bar.Location = '0,110'; $bar.Size = New-Object System.Drawing.Size(560, 3); $bar.BackColor = $cHoney
+$form.Controls.Add($bar)
 
-$rbHost = New-Object System.Windows.Forms.RadioButton
-$rbHost.Text = 'Ser anfitrión (mi partida, yo invito)'
-$rbHost.Location = '20,60'; $rbHost.AutoSize = $true
-$form.Controls.Add($rbHost)
-
-$rbJoin = New-Object System.Windows.Forms.RadioButton
-$rbJoin.Text = 'Unirme a la partida de otra persona'
-$rbJoin.Location = '20,90'; $rbJoin.AutoSize = $true
-$form.Controls.Add($rbJoin)
+# role cards (radio buttons drawn as toggle buttons)
+function New-RoleCard([string]$head, [string]$text, [int]$x) {
+    $rb = New-Object System.Windows.Forms.RadioButton
+    $rb.Appearance = 'Button'; $rb.FlatStyle = 'Flat'; $rb.TextAlign = 'MiddleCenter'
+    $rb.Text = "$head`n$text"; $rb.Font = New-Font 10.5 'Bold'
+    $rb.Location = "$x,130"; $rb.Size = New-Object System.Drawing.Size(250, 72)
+    $rb.BackColor = $cCard; $rb.ForeColor = $cText; $rb.Cursor = 'Hand'
+    $rb.FlatAppearance.BorderSize = 2; $rb.FlatAppearance.BorderColor = $cCard
+    $rb.FlatAppearance.CheckedBackColor = $cHoney
+    $rb.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(70, 60, 82)
+    $form.Controls.Add($rb)
+    return $rb
+}
+$rbHost = New-RoleCard 'Ser anfitrión' 'mi partida, yo invito' 20
+$rbJoin = New-RoleCard 'Unirme' 'a la partida de otra persona' 290
 
 $ipLabel = New-Object System.Windows.Forms.Label
-$ipLabel.Text = 'IP del anfitrión:'
-$ipLabel.Location = '40,125'; $ipLabel.AutoSize = $true
+$ipLabel.Text = 'IP del anfitrión'; $ipLabel.ForeColor = $cMuted
+$ipLabel.Location = '22,222'; $ipLabel.AutoSize = $true
 $form.Controls.Add($ipLabel)
-
 $ipBox = New-Object System.Windows.Forms.TextBox
-$ipBox.Location = '160,122'; $ipBox.Width = 200
+$ipBox.Location = '140,218'; $ipBox.Width = 400; $ipBox.Font = New-Font 11
+$ipBox.BackColor = $cCard; $ipBox.ForeColor = $cText; $ipBox.BorderStyle = 'FixedSingle'
 $form.Controls.Add($ipBox)
 
 $info = New-Object System.Windows.Forms.TextBox
-$info.Multiline = $true; $info.ReadOnly = $true; $info.ScrollBars = 'Vertical'
-$info.Location = '20,160'; $info.Size = New-Object System.Drawing.Size(465, 150)
-$form.Controls.Add($info)
+$info.Multiline = $true; $info.ReadOnly = $true; $info.ScrollBars = 'Vertical'; $info.TabStop = $false
+$info.BorderStyle = 'None'; $info.BackColor = $cPanel; $info.ForeColor = $cText; $info.Font = New-Font 9.5
+$infoBox = New-Object System.Windows.Forms.Panel
+$infoBox.Location = '20,258'; $infoBox.Size = New-Object System.Drawing.Size(520, 196); $infoBox.BackColor = $cPanel
+$infoBox.Padding = New-Object System.Windows.Forms.Padding(12, 10, 6, 10)
+$info.Dock = 'Fill'
+$infoBox.Controls.Add($info)
+$form.Controls.Add($infoBox)
 
 $status = New-Object System.Windows.Forms.Label
-$status.Location = '20,320'; $status.Size = New-Object System.Drawing.Size(465, 22)
+$status.Location = '20,464'; $status.Size = New-Object System.Drawing.Size(520, 22); $status.ForeColor = $cHoney
 $form.Controls.Add($status)
 
+function Set-FlatButton($b, $back, $fore, $hover) {
+    $b.FlatStyle = 'Flat'; $b.FlatAppearance.BorderSize = 0; $b.Cursor = 'Hand'
+    $b.BackColor = $back; $b.ForeColor = $fore; $b.FlatAppearance.MouseOverBackColor = $hover
+}
 $play = New-Object System.Windows.Forms.Button
-$play.Text = 'Jugar'
-$play.Location = '385,350'; $play.Size = New-Object System.Drawing.Size(100, 32)
+$play.Text = 'JUGAR'; $play.Font = New-Font 13 'Bold'
+$play.Location = '360,496'; $play.Size = New-Object System.Drawing.Size(180, 46)
+Set-FlatButton $play $cHoney $cDark $cHoneyD
 $form.Controls.Add($play)
 $form.AcceptButton = $play
 
 # Invite: copies a ready-to-paste message with the best IP (VPN first) for the host to send.
 $invite = New-Object System.Windows.Forms.Button
-$invite.Text = 'Invitar (copiar mi IP)'
-$invite.Location = '20,350'; $invite.Size = New-Object System.Drawing.Size(190, 32)
+$invite.Text = 'Invitar  (copiar mi IP)'; $invite.Font = New-Font 10.5 'Bold'
+$invite.Location = '20,496'; $invite.Size = New-Object System.Drawing.Size(210, 46)
+Set-FlatButton $invite $cCard $cHoney ([System.Drawing.Color]::FromArgb(70, 60, 82))
 $form.Controls.Add($invite)
 $invite.Add_Click({
     $ips = @(Get-MyIPs | ForEach-Object { ($_ -split ' ')[0] })
@@ -258,33 +309,43 @@ $invite.Add_Click({
         [System.Windows.Forms.MessageBox]::Show('No encontré ninguna IP de red.', 'HoneyCoop', 'OK', 'Warning') | Out-Null
         return
     }
-    $msg = "¡Únete a mi secta en Honey, I Joined a Cult! Abre HoneyCoop, elige «Unirme a la partida de otra persona» y escribe esta IP: $best`r`nDescarga: https://github.com/podselxd/HoneyCoop/releases/latest"
+    $msg = "¡Únete a mi secta en Honey, I Joined a Cult! Abre HoneyCoop, elige «Unirme» y escribe esta IP: $best`r`nDescarga: https://github.com/podselxd/HoneyCoop/releases/latest"
     [System.Windows.Forms.Clipboard]::SetText($msg)
     $status.Text = "Invitación copiada (IP $best): pégala en el chat con Ctrl+V."
 })
 
 $hostHelp = @(
-    'Como anfitrión:',
-    '1. Pásale a tu compañera una de estas IPs (la de Radmin VPN o Tailscale si las usan):',
-    ''
+    'CÓMO SER ANFITRIÓN',
+    '',
+    '1. Pulsa «Invitar» y pégale el mensaje a tu compañero/a (lleva tu IP).',
+    '    Tus IPs:'
 ) + (Get-MyIPs | ForEach-Object { "      $_" }) + @(
     '',
-    '2. Cuando Windows pregunte por el firewall, permite el acceso.',
-    '3. Quédate en el menú del juego hasta que tu compañero/a se conecte: tu partida',
-    '   más reciente se le envía sola (el título de la ventana te va diciendo qué pasa).',
-    '4. Carga tu partida con "Continuar". La sincronización arranca sola.'
+    '2. Si Windows pregunta por el firewall, permite el acceso.',
+    '3. Quédate en el menú del juego hasta que se conecte: tu partida más',
+    '    reciente se le envía sola (el título de la ventana dice qué pasa).',
+    '4. Carga tu partida con «Continuar». La sincronización arranca sola.'
 )
 $joinHelp = @(
-    'Para unirte:',
-    '1. Escribe arriba la IP que te pasó el anfitrión.',
-    '2. Espera en el menú: cuando el título de la ventana diga "partida recibida",',
-    '   entra a "Cargar partida" y elige la ranura 5.',
-    '3. La sincronización arranca sola cuando los dos estén dentro.',
-    'Tu cámara es independiente: puedes moverte por donde quieras.'
+    'CÓMO UNIRTE',
+    '',
+    '1. Escribe arriba la IP que te pasó el anfitrión y pulsa JUGAR.',
+    '2. La primera vez diseñas tu líder: pulsa «Atrás» para guardarlo',
+    '    (F6 en el menú para cambiarlo después).',
+    '3. Cuando el título diga «partida recibida», entra a «Cargar partida»',
+    '    y elige la ranura 5.',
+    '4. La sincronización arranca sola cuando los dos estén dentro.',
+    '',
+    'Tu cámara es independiente: muévete por donde quieras.'
 )
 $update = {
     $ipBox.Enabled = $rbJoin.Checked
+    $ipLabel.Visible = $rbJoin.Checked; $ipBox.Visible = $rbJoin.Checked
     $invite.Visible = $rbHost.Checked
+    foreach ($rb in $rbHost, $rbJoin) {
+        $rb.ForeColor = if ($rb.Checked) { $cDark } else { $cText }
+        $rb.FlatAppearance.BorderColor = if ($rb.Checked) { $cHoney } else { $cCard }
+    }
     $info.Lines = if ($rbHost.Checked) { $hostHelp } else { $joinHelp }
 }
 $rbHost.Add_CheckedChanged($update)
@@ -296,6 +357,7 @@ if (Test-Path $Settings) {
     if ($saved.Count -gt 1) { $ipBox.Text = $saved[1] }
 } else { $rbJoin.Checked = $true }
 & $update
+$form.Add_Shown({ $play.Focus() })
 
 $play.Add_Click({
     try {
