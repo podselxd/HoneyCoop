@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -2255,6 +2256,225 @@ namespace
             g_lead.ready ? "ready" : "UNAVAILABLE", (void*)g_findInstance, g_lead.lookVars.size(), g_lead.look.size());
     }
 
+    // ---------------------------------------------------------------- designing the cult together
+    //
+    // While the host is in the cult-creation room (new game), the guest is taken there too and both edit the
+    // same cult: every choice either side makes (names, clothes, hats, colours, symbol, relic/statue) is sent to
+    // the other, last change wins. The leader part of the room stays each player's own (leader.txt). When the
+    // guest enters, the host first sends everything it has. The guest also keeps the latest cult choices in
+    // %LOCALAPPDATA%\HoneyCoop\cult.txt; the game itself then stores them in the shared save.
+
+    static const char* kCultSync[] = { "cultName", "cultNoun", "cultNounPlural", "cultDivineBeing", "cultHolyRoom",
+        "cultHolyRelic", "currentOutfit", "cultOutfit", "cultOutfitRear", "outfitColourNumber", "cultOutfitColour",
+        "currentHat", "cultHat", "cultHatRear", "hatColourNumber", "cultHatColour", "currentSymbol",
+        "cultSymbolColour", "currentSymbolColour", "currentRelic", "relicSprite", "idolRelicSprite", "relicBaseSize",
+        "relicBase", "relicBaseColour" };
+    // text globals -> the input box object that shows them
+    static const std::pair<const char*, const char*> kCultTextBoxes[] = { { "cultName", "obj_cultName" },
+        { "cultNoun", "obj_cultNoun" }, { "cultNounPlural", "obj_cultNounPlural" },
+        { "cultDivineBeing", "obj_cultDivineBeing" }, { "cultHolyRoom", "obj_cultHolyRoom" },
+        { "cultHolyRelic", "obj_cultHolyRelic" } };
+
+    struct CultCoop
+    {
+        bool meInRoom = false, peerInRoom = false;
+        bool haveSnapshot = false; // guest: the host's full set has arrived for this visit
+        bool needFull = false;     // host: send everything on the next tick
+        bool collabEditor = false; // guest: the editor was opened to design the cult together
+        std::unordered_map<std::string, Value> last;
+        int objNpcPreview = -1, scrCultistCreate = -1, scrSetText = -1, roomMenu = -1;
+        std::vector<std::pair<std::string, int>> boxes;
+    } g_cultCo;
+
+    bool SameValue(const Value& a, const Value& b)
+    {
+        return a.valid == b.valid && a.isStr == b.isStr && (a.isStr ? a.str == b.str : a.num == b.num);
+    }
+
+    std::string CultFile()
+    {
+        std::string f = LeaderFile();
+        return f.substr(0, f.find_last_of('\\') + 1) + "cult.txt";
+    }
+
+    void SaveCultFile()
+    {
+        std::ofstream f(CultFile());
+        f << "#cult1\n";
+        char num[64];
+        for (auto name : kCultSync)
+        {
+            auto it = g_cultCo.last.find(name);
+            if (it == g_cultCo.last.end() || !it->second.valid)
+                continue;
+            const Value& v = it->second;
+            if (v.isStr)
+            {
+                std::string s;
+                for (char c : v.str)
+                    s += c == '\n' ? std::string("\\n") : c == '\r' ? std::string("\\r") : c == '\\' ? std::string("\\\\") : std::string(1, c);
+                f << name << "\tS\t" << s << "\n";
+            }
+            else
+            {
+                snprintf(num, sizeof(num), "%.17g", v.num);
+                f << name << "\tR\t" << num << "\n";
+            }
+        }
+    }
+
+    void SendCult(bool full, const std::vector<std::pair<std::string, Value>>& entries)
+    {
+        net::Writer w;
+        w.u8(g_cultCo.meInRoom ? 1 : 0);
+        w.u8(full ? 1 : 0);
+        w.u32((uint32_t)entries.size());
+        for (auto& [name, v] : entries)
+        {
+            w.str(name);
+            w.u8(v.isStr ? 1 : 0);
+            if (v.isStr) w.str(v.str); else w.f64(v.num);
+        }
+        g_link.Send(net::MSG_CULT, w.buf);
+    }
+
+    void RunScriptAs(int32_t inst, int script, std::vector<RValue> args)
+    {
+        gm::CInstance* self = g_findInstance ? g_findInstance(inst) : nullptr;
+        if (!self || script < 0 || !g_lead.script_execute)
+            return;
+        args.insert(args.begin(), gm::Real(script));
+        RValue res = gm::Undefined();
+        g_lead.script_execute(&res, self, self, (int)args.size(), args.data());
+    }
+
+    void ForEachInstance(int obj, const std::function<void(int32_t)>& fn)
+    {
+        for (int i = 0, n = CountOf(obj); i < n; i++)
+        {
+            RValue fa[2] = { gm::Real(obj), gm::Real(i) };
+            RValue id = gm::Call(g_api.instance_find, 2, fa);
+            if (id.isNumber() && id.asNumber() >= 0)
+                fn((int32_t)id.asNumber());
+        }
+    }
+
+    void ApplyCult(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        bool peerIn = r.u8() != 0, full = r.u8() != 0;
+        uint32_t n = r.u32();
+        if (!r.ok())
+            return;
+        if (peerIn && !g_cultCo.peerInRoom && g_cfg.isHost)
+            g_cultCo.needFull = true;
+        if (peerIn != g_cultCo.peerInRoom)
+            Log("cult: the other player %s the cult-creation room\n", peerIn ? "entered" : "left");
+        g_cultCo.peerInRoom = peerIn;
+        if (!g_cultCo.meInRoom || n == 0)
+            return;
+        bool looks = false;
+        std::vector<std::string> texts;
+        for (uint32_t i = 0; i < n && r.ok(); i++)
+        {
+            std::string name = r.str();
+            Value v;
+            v.valid = true;
+            v.isStr = r.u8() != 0;
+            if (v.isStr) v.str = r.str(); else v.num = r.f64();
+            if (!r.ok())
+                break;
+            WriteGlobal(name, v);
+            g_cultCo.last[name] = v;
+            if (name.find("Outfit") != std::string::npos || name.find("Hat") != std::string::npos ||
+                name == "outfitColourNumber" || name == "hatColourNumber")
+                looks = true;
+            if (v.isStr)
+                texts.push_back(name);
+        }
+        if (full)
+            g_cultCo.haveSnapshot = true;
+        // The room's own controls keep their state in instances: refresh what they show.
+        if (looks && g_cultCo.objNpcPreview >= 0)
+            ForEachInstance(g_cultCo.objNpcPreview, [](int32_t id) { RunScriptAs(id, g_cultCo.scrCultistCreate, {}); });
+        for (auto& name : texts)
+            for (auto& [global, obj] : g_cultCo.boxes)
+                if (global == name && obj >= 0)
+                    ForEachInstance(obj, [&](int32_t id) {
+                        RValue txt = gm::Undefined();
+                        gm::RefString rs;
+                        RValue ga[2] = { gm::Real(id), gm::TempString(rs, "txt") };
+                        txt = gm::Call(g_api.variable_instance_get, 2, ga);
+                        if (txt.isNumber())
+                            RunScriptAs(id, g_cultCo.scrSetText, { txt, gm::PersistentString(g_cultCo.last[name].str) });
+                    });
+        if (!g_cfg.isHost)
+            SaveCultFile();
+    }
+
+    void CultCoopTick()
+    {
+        if (!g_lead.ready)
+            return;
+        if (g_cultCo.objNpcPreview < 0)
+        {
+            g_cultCo.objNpcPreview = AssetIndex("obj_npcPreview");
+            g_cultCo.scrCultistCreate = AssetIndex("scr_cultistCreate");
+            g_cultCo.scrSetText = AssetIndex("input_text_set_text");
+            g_cultCo.roomMenu = AssetIndex("rm_start");
+            for (auto& [global, obj] : kCultTextBoxes)
+                g_cultCo.boxes.emplace_back(global, AssetIndex(obj));
+        }
+        bool inRoom = CountOf(g_lead.objLeaderPreview) > 0;
+        static DWORD lastPresence = 0;
+        DWORD now = GetTickCount();
+        if (inRoom != g_cultCo.meInRoom)
+        {
+            g_cultCo.meInRoom = inRoom;
+            g_cultCo.last.clear();
+            g_cultCo.haveSnapshot = false;
+            if (g_cfg.isHost && inRoom)
+                g_cultCo.needFull = true;
+            Log("cult: %s the cult-creation room\n", inRoom ? "entered" : "left");
+        }
+        if (!g_link.Connected())
+        {
+            g_cultCo.peerInRoom = false;
+            return;
+        }
+        if (now - lastPresence > 1000)
+        {
+            lastPresence = now;
+            SendCult(false, {});
+        }
+        if (!inRoom || !g_cultCo.peerInRoom)
+            return;
+        // The guest only joins in once it has the host's set (otherwise its room defaults would win).
+        if (!g_cfg.isHost && !g_cultCo.haveSnapshot)
+            return;
+        std::vector<std::pair<std::string, Value>> changed;
+        for (auto name : kCultSync)
+        {
+            Value v = ReadGlobal(name);
+            if (!v.valid)
+                continue;
+            auto it = g_cultCo.last.find(name);
+            if (g_cultCo.needFull || it == g_cultCo.last.end() || !SameValue(it->second, v))
+            {
+                changed.emplace_back(name, v);
+                g_cultCo.last[name] = v;
+            }
+        }
+        bool full = g_cultCo.needFull;
+        g_cultCo.needFull = false;
+        if (!changed.empty())
+        {
+            SendCult(full, changed);
+            if (!g_cfg.isHost)
+                SaveCultFile();
+        }
+    }
+
     // Client, main menu: open the trimmed-down customisation room the first time (no saved design) or on F6.
     void ClientLeaderEditor(bool inGame, bool f6)
     {
@@ -2272,12 +2492,17 @@ namespace
         bool menuSettled = atMenu && GetTickCount() - menuSince > 2000;
         // First time: wait for the host's save (it carries the cult to show as a guide), at most 20 s.
         bool firstTimeReady = g_saveReceived || (menuSince && GetTickCount() - menuSince > 20000);
-        if (!g_lead.editing && menuSettled && (f6 || (g_lead.look.empty() && !g_lead.promptedOnce && firstTimeReady)))
+        // The host is designing a new cult: join in.
+        bool collab = g_link.Connected() && g_cultCo.peerInRoom;
+        if (!g_lead.editing && menuSettled && (f6 || collab || (g_lead.look.empty() && !g_lead.promptedOnce && firstTimeReady)))
         {
             g_lead.promptedOnce = true;
             g_lead.editing = true;
             g_lead.sawEditor = false;
+            g_cultCo.collabEditor = collab;
             LoadHostCult();
+            if (collab)
+                g_lead.hostCult.clear(); // nothing locked: the cult is edited live together
             // Host's cult (locked) and the host leader's clothes (a starting point) before the room's Create
             // events read them.
             for (auto& [name, v] : g_lead.hostCult)
@@ -2309,6 +2534,15 @@ namespace
             return;
         if (inEditor)
         {
+            // Designing together and the host left the room (started the game or went back): back to the menu.
+            if (g_cultCo.collabEditor && g_lead.sawEditor && !g_cultCo.peerInRoom && g_cultCo.roomMenu >= 0)
+            {
+                CaptureLeaderLook();
+                RValue rm = gm::Real(g_cultCo.roomMenu);
+                gm::Call(g_lead.room_goto, 1, &rm);
+                Log("cult: host left the cult room, guest back to the menu\n");
+                return;
+            }
             if (!g_lead.sawEditor && !g_lead.hostCult.empty())
             {
                 // The room's Create derived its own indices from the host's values: lock those too.
@@ -2331,7 +2565,7 @@ namespace
                 for (auto& [name, v] : g_lead.hostCult)
                     WriteGlobal(name, v);
             }
-            else
+            else if (!g_cultCo.collabEditor)
             {
                 for (int obj : g_lead.cultObjs)
                 {
@@ -2339,7 +2573,7 @@ namespace
                     gm::Call(g_lead.instance_deactivate_object, 1, &a);
                 }
             }
-            for (int obj : g_lead.hostCult.empty() ? g_lead.invisibleObjs : std::vector<int>{})
+            for (int obj : g_lead.hostCult.empty() && !g_cultCo.collabEditor ? g_lead.invisibleObjs : std::vector<int>{})
             {
                 for (int i = 0, n = CountOf(obj); i < n; i++)
                 {
@@ -2594,6 +2828,9 @@ namespace
                         SendInstanceFull(r.i32());
                 }
                 break;
+            case net::MSG_CULT:
+                ApplyCult(m.data);
+                break;
             case net::MSG_CURSOR:
                 ApplyCursor(m.data);
                 break;
@@ -2809,6 +3046,12 @@ namespace
         {
             lastEditorCheck = now;
             ClientLeaderEditor(CountOf(g_timerObj) > 0, f6);
+        }
+        static DWORD lastCultTick = 0;
+        if (now - lastCultTick > 150)
+        {
+            lastCultTick = now;
+            CultCoopTick();
         }
 
         if (KeyPressed(VK_F8))

@@ -402,7 +402,9 @@ $hostHelp = @(
     '2. Si Windows pregunta por el firewall, permite el acceso.',
     '3. Quédate en el menú del juego hasta que se conecte: tu partida más',
     '    reciente se le envía sola (el título de la ventana dice qué pasa).',
-    '4. Carga tu partida con «Continuar». La sincronización arranca sola.'
+    '4. Carga tu partida con «Continuar». La sincronización arranca sola.',
+    '    ¿Secta nueva? «Nueva partida»: tu compañero/a entra a la pantalla de',
+    '    creación y la diseñan juntos (cada quien su propio líder).'
 )
 $joinHelp = @(
     'CÓMO UNIRTE',

@@ -30,6 +30,7 @@ namespace net
         MSG_CLIENT_INST_VARS = 14,// client -> host: instance variables the client player changed
         MSG_CURSOR = 15,          // either way: this player's mouse position in room coordinates
         MSG_INST_IDS = 16,        // host -> client: complete list of synced instance ids
+        MSG_CULT = 17,            // either way: cult-creation screen presence + choices (both design the cult together)
     };
 
     struct Message
