@@ -147,7 +147,7 @@ function Write-Config([bool]$isHost, [string]$ip) {
         'sync_instances=1',
         'client_destroy_extra=1',
         'auto_sync=1',
-        'share_save=AutoSave.sav',
+        'share_save=auto',
         'receive_save_as=SaveGame5.sav'
     )
     Set-Content -Path $Ini -Value $lines -Encoding ascii
@@ -230,15 +230,16 @@ $hostHelp = @(
 ) + (Get-MyIPs | ForEach-Object { "      $_" }) + @(
     '',
     '2. Cuando Windows pregunte por el firewall, permite el acceso.',
-    '3. En el menú del juego, cuando el título diga "conectado", pulsa F7 para enviarle tu partida.',
+    '3. Quédate en el menú del juego hasta que tu compañero/a se conecte: tu partida',
+    '   más reciente se le envía sola (el título de la ventana te va diciendo qué pasa).',
     '4. Carga tu partida con "Continuar". La sincronización arranca sola.'
 )
 $joinHelp = @(
     'Para unirte:',
     '1. Escribe arriba la IP que te pasó el anfitrión.',
-    '2. Espera en el menú a que el título de la ventana diga "conectado".',
-    '3. Cuando el anfitrión pulse F7, su partida llega a tu ranura 5.',
-    '4. "Cargar partida" -> ranura 5. La sincronización arranca sola.',
+    '2. Espera en el menú: cuando el título de la ventana diga "partida recibida",',
+    '   entra a "Cargar partida" y elige la ranura 5.',
+    '3. La sincronización arranca sola cuando los dos estén dentro.',
     'Tu cámara es independiente: puedes moverte por donde quieras.'
 )
 $update = {

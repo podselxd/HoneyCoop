@@ -37,7 +37,7 @@ namespace
         int instancesIntervalMs = 250;
         std::vector<std::string> instanceParents;
         std::vector<std::string> globalExclude;
-        std::string shareSave = "AutoSave.sav";
+        std::string shareSave = "auto";
         std::string receiveSaveAs = "SaveGame5.sav";
     };
 
@@ -187,6 +187,7 @@ namespace
     int g_loaderParentObj = -1; // parent of every loader controller (cont_contLoad, cont_loadSavedCult...)
     bool g_peerInGame = false;  // host: the client reported a loaded save
     int g_reportedInGame = -1;  // client: last in-game state sent to the host
+    bool g_saveReceived = false; // client: the host's save arrived (slot 5)
 
     std::vector<int> g_parentObjs;
     std::vector<bool> g_parentBuildable;
@@ -1364,18 +1365,42 @@ namespace
 
     // ---------------------------------------------------------------- save transfer
 
+    // "auto": the most recently written game save — what the main menu's "Continuar" loads.
+    std::string PickSaveToShare()
+    {
+        if (Lower(g_cfg.shareSave) != "auto")
+            return g_cfg.shareSave;
+        static const char* candidates[] = { "AutoSave.sav", "QuickSave.sav", "SaveGame1.sav", "SaveGame2.sav",
+            "SaveGame3.sav", "SaveGame4.sav", "SaveGame5.sav" };
+        std::string best;
+        FILETIME bestTime{};
+        for (auto c : candidates)
+        {
+            WIN32_FILE_ATTRIBUTE_DATA a;
+            if (!GetFileAttributesExA((SaveDir() + c).c_str(), GetFileExInfoStandard, &a))
+                continue;
+            if (best.empty() || CompareFileTime(&a.ftLastWriteTime, &bestTime) > 0)
+            {
+                best = c;
+                bestTime = a.ftLastWriteTime;
+            }
+        }
+        return best;
+    }
+
     void SendSave()
     {
-        std::string path = SaveDir() + g_cfg.shareSave;
+        std::string name = PickSaveToShare();
+        std::string path = SaveDir() + name;
         std::ifstream f(path, std::ios::binary);
-        if (!f)
+        if (name.empty() || !f)
         {
-            Log("save: cannot open %s\n", path.c_str());
+            Log("save: nothing to share (%s)\n", path.c_str());
             return;
         }
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         net::Writer w;
-        w.str(g_cfg.shareSave);
+        w.str(name);
         w.u32((uint32_t)bytes.size());
         w.raw(bytes.data(), bytes.size());
         g_link.Send(net::MSG_SAVE_FILE, w.buf);
@@ -1402,7 +1427,8 @@ namespace
         }
         std::ofstream f(target, std::ios::binary);
         f.write(reinterpret_cast<const char*>(data.data() + data.size() - n), n);
-        Log("save: received host's %s (%u bytes) -> %s. Load it from the menu, then press F8.\n", from.c_str(), n, target.c_str());
+        g_saveReceived = true;
+        Log("save: received host's %s (%u bytes) -> %s. Load it from the menu.\n", from.c_str(), n, target.c_str());
     }
 
     // ---------------------------------------------------------------- sync control
@@ -1538,16 +1564,32 @@ namespace
             else
                 return;
         }
-        char t[256];
-        snprintf(t, sizeof(t), "Honey, I Joined a Cult  [COOP %s | %s | sync %s]  F8 sync  %s",
-            g_cfg.isHost ? "HOST" : "CLIENTE",
-            g_link.Connected() ? "conectado" : (g_cfg.isHost ? "esperando cliente" : "conectando..."),
-            g_syncOn ? "ON" : "OFF",
-            g_cfg.isHost ? "F7 enviar partida" : "");
-        if (g_lastTitle != t)
+        // Tells each player what to do next.
+        const wchar_t* state;
+        bool connected = g_link.Connected();
+        if (g_cfg.isHost)
         {
-            g_lastTitle = t;
-            SetWindowTextA(g_gameWnd, t);
+            if (!connected) state = L"esperando a tu compañero/a…";
+            else if (g_syncOn) state = L"jugando juntos";
+            else if (!g_peerInGame) state = L"conectado · partida enviada · carga con «Continuar» (F7 = reenviar)";
+            else state = L"tu compañero/a está listo · carga con «Continuar»";
+        }
+        else
+        {
+            if (!connected) state = L"conectando con el anfitrión…";
+            else if (g_syncOn) state = L"jugando juntos";
+            else if (g_reportedInGame == 1) state = L"esperando a que el anfitrión cargue su partida…";
+            else if (g_saveReceived) state = L"partida recibida · «Cargar partida» → ranura 5";
+            else state = L"conectado · esperando la partida del anfitrión…";
+        }
+        wchar_t t[256];
+        _snwprintf(t, 256, L"Honey, I Joined a Cult  [HoneyCoop %ls: %ls]", g_cfg.isHost ? L"anfitrión" : L"invitado", state);
+        t[255] = 0;
+        std::string key(reinterpret_cast<const char*>(t), wcslen(t) * sizeof(wchar_t));
+        if (g_lastTitle != key)
+        {
+            g_lastTitle = key;
+            SetWindowTextW(g_gameWnd, t);
         }
     }
 
@@ -1610,6 +1652,9 @@ namespace
             g_link.Send(net::MSG_HELLO, w.buf);
             g_peerInGame = false;
             g_reportedInGame = -1;
+            // Host still in the menu: hand the save over right away so both load the same file.
+            if (g_cfg.isHost && !InGame())
+                SendSave();
         }
         wasConnected = connectedNow;
 
