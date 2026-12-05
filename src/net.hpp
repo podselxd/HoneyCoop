@@ -31,6 +31,8 @@ namespace net
         MSG_CURSOR = 15,          // either way: this player's mouse position in room coordinates
         MSG_INST_IDS = 16,        // host -> client: complete list of synced instance ids
         MSG_CULT = 17,            // either way: cult-creation screen presence + choices (both design the cult together)
+        MSG_DS_DELTA = 18,        // either way: global ds structures as changes against the last one sent
+        MSG_DS_RESYNC = 19,       // either way: my copy didn't match your delta, send this structure whole
     };
 
     struct Message

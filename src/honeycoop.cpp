@@ -552,6 +552,8 @@ namespace
         size_t lastLen = 0;
         bool seeded = false;
         bool engine = false; // client: changes with nobody acting -> never reported
+        std::string sentBase; // last contents sent to the peer (deltas are made against it)
+        std::string recvBase; // last contents received from the peer, before id translation
     };
     std::vector<GlobalDs> g_globalDs;
     std::unordered_map<std::string, size_t> g_globalDsIndex;
@@ -1122,6 +1124,109 @@ namespace
 
     int g_dsSent = 0, g_dsApplied = 0;
 
+    uint32_t Fnv(const std::string& s)
+    {
+        uint32_t h = 2166136261u;
+        for (unsigned char c : s) { h ^= c; h *= 16777619u; }
+        return h;
+    }
+
+    // One structure as a change against what this side sent last; the peer keeps the same base, so a
+    // 3.7 MB grid with a few changed cells costs a few hundred bytes. Modes: 0 whole, 1 changed 64-char
+    // chunks (same size), 2 one changed span (size changed).
+    void WriteDsDelta(net::Writer& w, GlobalDs& gd, const std::string& blob)
+    {
+        w.str(gd.name);
+        const std::string& base = gd.sentBase;
+        const size_t C = 64;
+        if (!base.empty() && base.size() == blob.size())
+        {
+            std::vector<uint32_t> idx;
+            for (size_t i = 0; i < blob.size(); i += C)
+                if (memcmp(base.data() + i, blob.data() + i, std::min(C, blob.size() - i)) != 0)
+                    idx.push_back((uint32_t)(i / C));
+            if (idx.size() * C < blob.size() / 2)
+            {
+                w.u8(1);
+                w.u32(Fnv(base));
+                w.u32((uint32_t)idx.size());
+                for (uint32_t k : idx)
+                {
+                    w.u32(k);
+                    w.str(blob.substr((size_t)k * C, std::min(C, blob.size() - (size_t)k * C)));
+                }
+                gd.sentBase = blob;
+                return;
+            }
+        }
+        else if (!base.empty())
+        {
+            size_t mx = std::min(base.size(), blob.size()), p = 0, sfx = 0;
+            while (p < mx && base[p] == blob[p]) p++;
+            while (sfx < mx - p && base[base.size() - 1 - sfx] == blob[blob.size() - 1 - sfx]) sfx++;
+            size_t mid = blob.size() - p - sfx;
+            if (mid < blob.size() / 2)
+            {
+                w.u8(2);
+                w.u32(Fnv(base));
+                w.u32((uint32_t)p);
+                w.u32((uint32_t)sfx);
+                w.str(blob.substr(p, mid));
+                gd.sentBase = blob;
+                return;
+            }
+        }
+        w.u8(0);
+        w.str(blob);
+        gd.sentBase = blob;
+    }
+
+    // 1 = ok (out = full contents, base updated), 0 = our base doesn't match (ask for it whole), -1 = bad data.
+    int ReadDsDelta(net::Reader& r, std::string& base, std::string& out)
+    {
+        uint8_t mode = r.u8();
+        if (mode == 0)
+        {
+            out = r.str();
+            if (!r.ok()) return -1;
+            base = out;
+            return 1;
+        }
+        uint32_t h = r.u32();
+        bool match = Fnv(base) == h;
+        if (mode == 1)
+        {
+            const size_t C = 64;
+            uint32_t n = r.u32();
+            out = base;
+            for (uint32_t i = 0; i < n && r.ok(); i++)
+            {
+                uint32_t k = r.u32();
+                std::string chunk = r.str();
+                size_t at = (size_t)k * C;
+                if (match && at + chunk.size() <= out.size())
+                    memcpy(&out[at], chunk.data(), chunk.size());
+                else
+                    match = false;
+            }
+        }
+        else if (mode == 2)
+        {
+            uint32_t p = r.u32(), sfx = r.u32();
+            std::string mid = r.str();
+            if (match && (size_t)p + sfx <= base.size())
+                out = base.substr(0, p) + mid + base.substr(base.size() - sfx);
+            else
+                match = false;
+        }
+        else
+            return -1;
+        if (!r.ok()) return -1;
+        if (!match) return 0;
+        base = out;
+        return 1;
+    }
+
     // Host: send global ds structures whose contents changed (round robin, a slice per tick).
     void ScanGlobalDs()
     {
@@ -1150,14 +1255,13 @@ namespace
                 Log("global ds %s too big to sync (%zu bytes)\n", gd.name.c_str(), blob.size());
                 continue;
             }
-            w.str(gd.name);
-            w.str(blob);
+            WriteDsDelta(w, gd, blob);
             count++;
         }
         if (!count)
             return;
         memcpy(w.buf.data(), &count, 4);
-        g_link.Send(net::MSG_DS_GLOBALS, w.buf);
+        g_link.Send(net::MSG_DS_DELTA, w.buf);
         g_dsSent += count;
     }
 
@@ -1231,10 +1335,11 @@ namespace
             gd.lastHash = h;
             gd.lastLen = blob.size();
             TranslateBlob(gd.type, blob, -1);
-            g_scan.dw.str(gd.name);
-            g_scan.dw.str(blob);
+            size_t before = g_scan.dw.buf.size();
+            WriteDsDelta(g_scan.dw, gd, blob);
             g_scan.dcount++;
-            Log("client action: global ds %s (%zu bytes)\n", gd.name.c_str(), blob.size());
+            Log("client action: global ds %s (%zu bytes, sent %zu)\n", gd.name.c_str(), blob.size(),
+                g_scan.dw.buf.size() - before);
         }
         size_t iEnd = std::min(g_scan.ii + 4, g_scan.insts.size());
         for (; g_scan.ii < iEnd; g_scan.ii++)
@@ -1265,7 +1370,7 @@ namespace
         if (g_scan.dcount)
         {
             memcpy(g_scan.dw.buf.data(), &g_scan.dcount, 4);
-            g_link.Send(net::MSG_DS_GLOBALS, g_scan.dw.buf);
+            g_link.Send(net::MSG_DS_DELTA, g_scan.dw.buf);
             g_dsSent += g_scan.dcount;
         }
         g_scan.active = false;
@@ -1356,16 +1461,33 @@ namespace
         }
     }
 
-    void ApplyGlobalDs(const std::vector<uint8_t>& data)
+    void ApplyGlobalDs(const std::vector<uint8_t>& data, bool delta)
     {
         net::Reader r(data);
         uint32_t count = r.u32();
         for (uint32_t k = 0; k < count && r.ok(); k++)
         {
-            std::string name = r.str(), blob = r.str();
+            std::string name = r.str(), blob;
+            auto it = g_globalDsIndex.find(name);
+            if (delta)
+            {
+                std::string dummy;
+                int res = ReadDsDelta(r, it == g_globalDsIndex.end() ? dummy : g_globalDs[it->second].recvBase, blob);
+                if (res < 0)
+                    break;
+                if (res == 0)
+                {
+                    Log("global ds %s: delta doesn't match our copy, asking for it whole\n", name.c_str());
+                    net::Writer w;
+                    w.str(name);
+                    g_link.Send(net::MSG_DS_RESYNC, w.buf);
+                    continue;
+                }
+            }
+            else
+                blob = r.str();
             if (!r.ok())
                 break;
-            auto it = g_globalDsIndex.find(name);
             if (it == g_globalDsIndex.end())
                 continue;
             GlobalDs& gd = g_globalDs[it->second];
@@ -1388,6 +1510,29 @@ namespace
             gd.seeded = true;
             g_dsApplied++;
         }
+    }
+
+    // The peer's copy didn't match our delta: send that structure whole.
+    void ResendGlobalDs(const std::vector<uint8_t>& data)
+    {
+        net::Reader r(data);
+        std::string name = r.str();
+        auto it = g_globalDsIndex.find(name);
+        if (!r.ok() || it == g_globalDsIndex.end())
+            return;
+        GlobalDs& gd = g_globalDs[it->second];
+        Value v = ReadGlobal(gd.name);
+        if (!v.valid || v.isStr || !DsExists(v.num, gd.type))
+            return;
+        std::string blob = DsWrite(v.num, gd.type);
+        if (!g_cfg.isHost)
+            TranslateBlob(gd.type, blob, -1);
+        gd.sentBase.clear();
+        net::Writer w;
+        w.u32(1);
+        WriteDsDelta(w, gd, blob);
+        g_link.Send(net::MSG_DS_DELTA, w.buf);
+        Log("global ds %s: resent whole (%zu bytes)\n", name.c_str(), blob.size());
     }
 
     // ---------------------------------------------------------------- instance sync
@@ -2750,6 +2895,8 @@ namespace
                 gd.lastLen = 0;
                 gd.seeded = false;
                 gd.engine = g_presetEngine.count(gd.name) > 0;
+                gd.sentBase.clear();
+                gd.recvBase.clear();
             }
             if (g_cfg.isHost)
             {
@@ -2853,7 +3000,13 @@ namespace
                 if (!g_cfg.isHost && g_syncOn) ApplyCreateAck(m.data);
                 break;
             case net::MSG_DS_GLOBALS:
-                if (g_syncOn && g_deepCopyOk) ApplyGlobalDs(m.data);
+                if (g_syncOn && g_deepCopyOk) ApplyGlobalDs(m.data, false);
+                break;
+            case net::MSG_DS_DELTA:
+                if (g_syncOn && g_deepCopyOk) ApplyGlobalDs(m.data, true);
+                break;
+            case net::MSG_DS_RESYNC:
+                if (g_syncOn && g_deepCopyOk) ResendGlobalDs(m.data);
                 break;
             }
         }
