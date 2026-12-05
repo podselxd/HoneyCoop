@@ -196,6 +196,11 @@ if ($Headless) {
 # ------------------------------------------------------------------ window
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
+# Own taskbar identity: otherwise Windows groups the window under powershell.exe and shows its icon.
+try {
+    Add-Type -Namespace HC -Name Shell -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern int SetCurrentProcessExplicitAppUserModelID([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string id);'
+    [void][HC.Shell]::SetCurrentProcessExplicitAppUserModelID('podselxd.HoneyCoop.Launcher')
+} catch { }
 $cBg     = [System.Drawing.Color]::FromArgb(28, 24, 34)
 $cPanel  = [System.Drawing.Color]::FromArgb(40, 34, 48)
 $cCard   = [System.Drawing.Color]::FromArgb(52, 44, 62)

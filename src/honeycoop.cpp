@@ -2192,6 +2192,16 @@ namespace
     // ---------------------------------------------------------------- save transfer
 
     // "auto": the most recently written game save — what the main menu's "Continuar" loads.
+    FILETIME g_sentSaveTime{};
+
+    FILETIME SaveTime(const std::string& name)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (name.empty() || !GetFileAttributesExA((SaveDir() + name).c_str(), GetFileExInfoStandard, &a))
+            return FILETIME{};
+        return a.ftLastWriteTime;
+    }
+
     std::string PickSaveToShare()
     {
         if (Lower(g_cfg.shareSave) != "auto")
@@ -2230,6 +2240,7 @@ namespace
         w.u32((uint32_t)bytes.size());
         w.raw(bytes.data(), bytes.size());
         g_link.Send(net::MSG_SAVE_FILE, w.buf);
+        g_sentSaveTime = SaveTime(name);
         Log("save: sent %s (%zu bytes)\n", path.c_str(), bytes.size());
     }
 
@@ -2426,7 +2437,8 @@ namespace
         {
             if (!connected) state = L"esperando a tu compañero/a…";
             else if (g_syncOn) state = L"jugando juntos";
-            else if (!g_peerInGame) state = L"conectado · partida enviada · carga con «Continuar» (F7 = reenviar)";
+            else if (!g_peerInGame && InGame()) state = L"¿partida nueva? guárdala y se le envía sola a tu compañero/a";
+            else if (!g_peerInGame) state = L"conectado · partida enviada · «Continuar», o «Nueva partida» y guárdala";
             else state = L"tu compañero/a está listo · carga con «Continuar»";
         }
         else
@@ -2572,6 +2584,18 @@ namespace
             SetSync(!g_syncOn, true);
         if (g_cfg.isHost && KeyPressed(VK_F7) && g_link.Connected())
             SendSave();
+        // The host saved again (e.g. a brand-new game) while the guest is still in the menu: resend it.
+        static DWORD lastSaveCheck = 0;
+        if (g_cfg.isHost && connectedNow && !g_peerInGame && now - lastSaveCheck > 1000)
+        {
+            lastSaveCheck = now;
+            FILETIME t = SaveTime(PickSaveToShare());
+            if ((t.dwLowDateTime || t.dwHighDateTime) && CompareFileTime(&t, &g_sentSaveTime) != 0)
+            {
+                Log("save: the host saved again, resending\n");
+                SendSave();
+            }
+        }
 
         HandleMessages();
 
