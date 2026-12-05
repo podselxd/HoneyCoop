@@ -377,6 +377,14 @@ if (Test-Path $Settings) {
 } else { $rbJoin.Checked = $true }
 & $update
 $form.Add_Shown({ $play.Focus() })
+# Dark title bar to match the window (Windows 10 20H1+ / 11); ignored elsewhere.
+$form.Add_HandleCreated({
+    try {
+        Add-Type -Namespace HC -Name Dwm -MemberDefinition '[System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr h, int a, ref int v, int s);' -ErrorAction SilentlyContinue
+        $on = 1; [void][HC.Dwm]::DwmSetWindowAttribute($form.Handle, 20, [ref]$on, 4)
+        $cap = 0x00302228; [void][HC.Dwm]::DwmSetWindowAttribute($form.Handle, 35, [ref]$cap, 4)   # caption colour (Win11)
+    } catch { }
+})
 
 $play.Add_Click({
     try {
