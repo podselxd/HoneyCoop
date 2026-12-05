@@ -902,6 +902,8 @@ namespace
     std::unordered_map<int32_t, std::unordered_map<std::string, std::string>> g_clientVarKnown;
     std::unordered_set<std::string> g_engineVarNames;
     std::unordered_set<int32_t> g_npcLocals; // our ids of mapped characters
+    bool IsProtectedLookVar(int32_t local, const std::string& name);
+    void StripProtectedLook(int32_t local, std::vector<VarEntry>& es);
     DWORD g_syncStartedAt = 0;
     void RememberClientVars(int32_t local, const std::vector<VarEntry>& es);
 
@@ -961,7 +963,7 @@ namespace
             return changed;
         for (auto& e : DumpVars(local))
         {
-            if (g_engineVarNames.count(e.name))
+            if (g_engineVarNames.count(e.name) || IsProtectedLookVar(local, e.name))
                 continue;
             auto k = kit->second.find(e.name);
             if (k == kit->second.end())
@@ -1051,6 +1053,7 @@ namespace
         if (it == g_hostToLocal.end() || !InstExists(it->second))
             return;
         TranslateEntries(es, +1);
+        StripProtectedLook(it->second, es);
         ApplyEntries(it->second, es);
         RememberClientVars(it->second, es);
         g_varUpdatesApplied += (int)es.size();
@@ -1391,10 +1394,12 @@ namespace
     std::unordered_map<int32_t, InstState> g_instSent; // host: last state sent per instance
     DWORD g_lastIdsSent = 0;
 
+    // Placed objects animate on their own on each screen (lights, machines...): their animation frame is not
+    // a change worth sending — otherwise ~1400 animated objects count as "moved" every tick.
     bool SameState(const InstState& a, const InstState& b)
     {
-        return a.obj == b.obj && a.x == b.x && a.y == b.y && a.sprite == b.sprite && a.image == b.image &&
-            a.xscale == b.xscale && a.depth == b.depth;
+        return a.obj == b.obj && a.x == b.x && a.y == b.y && a.sprite == b.sprite &&
+            (b.buildable || a.image == b.image) && a.xscale == b.xscale && a.depth == b.depth;
     }
 
     void SendInstances()
@@ -1455,8 +1460,9 @@ namespace
     // Client: map a host instance to one of ours, or ask for a full copy. Returns our id or -1.
     int32_t MapOrRequest(int32_t hostId, int32_t obj, std::vector<int32_t>& requests)
     {
+        // Mapped already: trust the mapping (the 2-second id list cleans up removals); just make sure it exists.
         auto it = g_hostToLocal.find(hostId);
-        if (it != g_hostToLocal.end() && InstExists(it->second) && (int32_t)InstGet(it->second, "object_index") == obj)
+        if (it != g_hostToLocal.end() && InstExists(it->second))
             return it->second;
         if (InstExists(hostId) && (int32_t)InstGet(hostId, "object_index") == obj && !g_localToHost.count(hostId))
         {
@@ -1495,7 +1501,8 @@ namespace
             InstSet(local, "x", s.x);
             InstSet(local, "y", s.y);
             InstSet(local, "sprite_index", s.sprite);
-            InstSet(local, "image_index", s.image);
+            if (npc)
+                InstSet(local, "image_index", s.image); // placed objects animate by themselves
             InstSet(local, "image_xscale", s.xscale);
             g_instancesApplied++;
         }
@@ -1713,6 +1720,474 @@ namespace
         }
     }
 
+    // ---------------------------------------------------------------- the guest's own look for the shared leader
+    //
+    // There is one real leader (the game treats it as a singleton: global.leaderId, demands, saves) and both
+    // players control it. Visually, each player sees it with their own design: on the guest's game the mod runs
+    // the game's own scr_leaderCreate *as the leader instance* with the guest's customisation values, and then
+    // keeps the host's copies of those appearance variables from overwriting it.
+    //
+    // The guest designs the look in the game's own customisation room, trimmed down to the leader part: the mod
+    // takes them to rm_cultSettings (automatically the first time, F6 in the menu afterwards) and deactivates
+    // everything about the cult. Leaving the room saves the design to %LOCALAPPDATA%\HoneyCoop\leader.txt.
+
+    typedef gm::CInstance* (*PFN_FindInstance)(int id);
+    PFN_FindInstance g_findInstance = nullptr;
+
+
+    // Never available to the guest: starting a game, difficulty, tutorial, saving/loading presets, randomising.
+    static const char* kCultSettingsHide[] = { "obj_cultDefaultsLeft", "obj_cultDefaultsRight",
+        "obj_difficultySwitch", "obj_difficulty_menu_mover", "obj_loadCultSettings", "obj_menu_difficulty",
+        "obj_previousCultSettings", "obj_saveCultSettings", "obj_startGame",
+        "obj_techTreeToggle", "obj_testRoom", "obj_testRoom2", "obj_tutorialModeButton", "obj_tutorialSwitch" };
+    // The cult's own controls: shown read-only with the host's choices when we have them, hidden otherwise.
+    static const char* kCultControls[] = { "obj_cultClothesColourPicker", "obj_cultClothesLeft",
+        "obj_cultClothesRight", "obj_cultDivineBeing", "obj_cultHatColourPicker", "obj_cultHatLeft", "obj_cultHatRight",
+        "obj_cultHolyRelic", "obj_cultHolyRelicAppearanceColourPicker", "obj_cultHolyRelicAppearanceLeft",
+        "obj_cultHolyRelicAppearanceRight", "obj_cultHolyRoom", "obj_cultName", "obj_cultNoun", "obj_cultNounPlural",
+        "obj_cultSymbolColourPicker", "obj_cultSymbolLeft", "obj_cultSymbolRight" };
+    // Previews other code still draws through: deactivating them leaves a red "missing" box, so hide them instead
+    // (only when there is no host guide to show in them).
+    static const char* kCultSettingsInvisible[] = { "obj_npcPreview", "obj_relicPreview", "obj_symbolPreview" };
+
+    // The host's cult as stored in its save (block "contMain", one grid row; column -> global). Sprites are
+    // stored by name. Columns checked against a real save of this game version; parsing refuses anything
+    // that doesn't match (sprite columns must hold "spr_..." names).
+    struct CultColumn { int col; const char* global; bool sprite; bool locked; };
+    static const CultColumn kCultColumns[] = {
+        { 1, "cultName", false, true }, { 2, "cultNoun", false, true }, { 3, "cultNounPlural", false, true },
+        { 4, "cultDivineBeing", false, true }, { 5, "cultHolyRoom", false, true }, { 6, "cultHolyRelic", false, true },
+        { 7, "idolRelicSprite", true, true }, { 8, "relicSprite", true, true }, { 9, "relicBaseSize", false, true },
+        { 10, "relicBase", true, true }, { 11, "relicBaseColour", false, true }, { 13, "currentRelic", false, true },
+        { 14, "currentSymbol", false, true }, { 15, "cultSymbolColour", false, true },
+        { 16, "cultOutfit", true, true }, { 17, "cultOutfitRear", true, true }, { 18, "cultOutfitColour", false, true },
+        { 19, "cultHat", true, true }, { 20, "cultHatRear", true, true }, { 21, "cultHatColour", false, true },
+        // the host leader's clothes: only a starting point for the guest's own design
+        { 22, "leaderOutfit", true, false }, { 23, "leaderOutfitRear", true, false },
+        { 24, "leaderOutfitColour", false, false }, { 25, "leaderHat", true, false },
+        { 26, "leaderHatRear", true, false }, { 27, "leaderHatColour", false, false } };
+
+    struct LeaderLookState
+    {
+        gm::TRoutine script_execute = nullptr, room_goto = nullptr, instance_deactivate_object = nullptr;
+        int roomCultSettings = -1, objLeaderPreview = -1, objLeader = -1, scrLeaderCreate = -1, objMainMenu = -1;
+        int scrPalette = -1;
+        std::vector<int> hideObjs, invisibleObjs, cultObjs;
+        std::vector<std::pair<std::string, Value>> hostCult;  // locked cult globals from the host's save
+        std::vector<std::pair<std::string, Value>> hostStart; // host leader's clothes: starting point
+        DWORD menuSettledAt = 0;
+        std::vector<std::pair<std::string, Value>> look; // the guest's design
+        std::unordered_set<std::string> lookVars;         // leader instance variables that make up the look
+        bool editing = false, sawEditor = false, promptedOnce = false;
+        int32_t appliedTo = -1;                            // our leader instance the look was applied to
+        bool ready = false;
+    } g_lead;
+
+    // FindInstance(id) -> CInstance*: the runner's own lookup, found through the helper that instance_exists uses
+    // (if id == -2 return other; if id == -1 return self; else call FindInstance(id)).
+    PFN_FindInstance LocateFindInstance()
+    {
+        auto base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+        auto nt = reinterpret_cast<PIMAGE_NT_HEADERS>(base + reinterpret_cast<PIMAGE_DOS_HEADER>(base)->e_lfanew);
+        auto sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+        {
+            if (memcmp(sec->Name, ".text", 6) != 0)
+                continue;
+            uint8_t* text = base + sec->VirtualAddress;
+            size_t size = sec->Misc.VirtualSize;
+            static const uint8_t sig[] = { 0x8B, 0x44, 0x24, 0x0C, 0x83, 0xF8, 0xFE, 0x74, 0x15, 0x83, 0xF8, 0xFF,
+                0x74, 0x0A, 0x50, 0xE8 };
+            for (size_t k = 0; k + sizeof(sig) + 4 <= size; k++)
+            {
+                if (memcmp(text + k, sig, sizeof(sig)) != 0)
+                    continue;
+                int32_t rel;
+                memcpy(&rel, text + k + sizeof(sig), 4);
+                uint8_t* target = text + k + sizeof(sig) + 4 + rel;
+                if (target >= text && target < text + size)
+                    return reinterpret_cast<PFN_FindInstance>(target);
+            }
+        }
+        return nullptr;
+    }
+
+    // Outside the game folder (%LOCALAPPDATA%\HoneyCoop) so reinstalls and game updates never lose the design.
+    std::string LeaderFile()
+    {
+        char buf[MAX_PATH];
+        DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+        std::string dir = std::string(buf, n) + "\\HoneyCoop";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        return dir + "\\leader.txt";
+    }
+
+    // Reads the host's cult choices from the save it sent us (slot 5). Empty result = no guide (cult hidden).
+    void LoadHostCult()
+    {
+        g_lead.hostCult.clear();
+        g_lead.hostStart.clear();
+        std::ifstream f(SaveDir() + g_cfg.receiveSaveAs, std::ios::binary);
+        if (!f)
+            return;
+        std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        size_t k = json.find("\"contMain\"");
+        size_t q1 = k == std::string::npos ? k : json.find('"', json.find(':', k) + 1);
+        size_t q2 = q1 == std::string::npos ? q1 : json.find('"', q1 + 1);
+        if (q2 == std::string::npos)
+            return;
+        std::string hex = json.substr(q1 + 1, q2 - q1 - 1);
+        std::vector<uint8_t> b(hex.size() / 2);
+        for (size_t i = 0; i < b.size(); i++)
+        {
+            int hi = HexDigit(hex[2 * i]), lo = HexDigit(hex[2 * i + 1]);
+            if (hi < 0 || lo < 0)
+                return;
+            b[i] = (uint8_t)(hi << 4 | lo);
+        }
+        // grid: int32 version, w, h, then cells (int32 kind + payload)
+        std::vector<Value> cells;
+        size_t p = 12;
+        auto rd32 = [&](int32_t& v) { if (p + 4 > b.size()) return false; memcpy(&v, &b[p], 4); p += 4; return true; };
+        while (cells.size() < 32)
+        {
+            int32_t kind;
+            if (!rd32(kind))
+                return;
+            Value v;
+            v.valid = true;
+            if (kind == 0) { if (p + 8 > b.size()) return; memcpy(&v.num, &b[p], 8); p += 8; }
+            else if (kind == 1)
+            {
+                int32_t n;
+                if (!rd32(n) || n < 0 || p + n > b.size()) return;
+                v.isStr = true;
+                v.str.assign(reinterpret_cast<const char*>(&b[p]), n);
+                p += n;
+            }
+            else if (kind == 7) { int32_t i; if (!rd32(i)) return; v.num = i; }
+            else if (kind == 10 || kind == 13) { int64_t i; if (p + 8 > b.size()) return; memcpy(&i, &b[p], 8); p += 8; v.num = (double)i; }
+            else if (kind == 5) v.valid = false;
+            else return;
+            cells.push_back(v);
+        }
+        std::vector<std::pair<std::string, Value>> locked, start;
+        for (auto& c : kCultColumns)
+        {
+            Value v = cells[c.col];
+            if (c.sprite)
+            {
+                if (!v.valid || !v.isStr || v.str.compare(0, 4, "spr_") != 0)
+                {
+                    Log("host cult: column %d isn't a sprite name — layout not recognised, no guide\n", c.col);
+                    return;
+                }
+                int idx = AssetIndex(v.str);
+                if (idx < 0)
+                    return;
+                v = Value{ true, false, (double)idx, {} };
+            }
+            if (!v.valid)
+                continue;
+            (c.locked ? locked : start).emplace_back(c.global, v);
+        }
+        g_lead.hostCult = locked;
+        g_lead.hostStart = start;
+        Log("host cult: %zu locked values from the host's save (%s)\n", locked.size(),
+            locked.empty() ? "" : locked[0].second.str.c_str());
+    }
+
+    // leader.txt: "#look2", then one "name<TAB>R|S<TAB>value" line per leader instance variable, as the
+    // customisation room's own preview (obj_leaderPreview runs scr_leaderCreate on itself) computed them.
+    void LoadLeaderLook()
+    {
+        g_lead.look.clear();
+        std::ifstream f(LeaderFile());
+        std::string line;
+        if (!std::getline(f, line) || Trim(line) != "#look2")
+            return; // missing, or the earlier format: design again once
+        while (std::getline(f, line))
+        {
+            size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+            if (t2 == std::string::npos)
+                continue;
+            Value v;
+            v.valid = true;
+            v.isStr = line[t1 + 1] == 'S';
+            std::string val = line.substr(t2 + 1);
+            if (v.isStr)
+            {
+                for (size_t i = 0; i < val.size(); i++)
+                {
+                    if (val[i] == '\\' && i + 1 < val.size())
+                    {
+                        char n = val[++i];
+                        v.str += n == 'n' ? '\n' : n == 'r' ? '\r' : n;
+                    }
+                    else
+                        v.str += val[i];
+                }
+            }
+            else
+                v.num = atof(val.c_str());
+            g_lead.look.emplace_back(line.substr(0, t1), v);
+        }
+    }
+
+    void CaptureLeaderLook()
+    {
+        RValue fa[2] = { gm::Real(g_lead.objLeaderPreview), gm::Real(0) };
+        RValue pr = gm::Call(g_api.instance_find, 2, fa);
+        if (!pr.isNumber() || pr.asNumber() < 0)
+            return;
+        std::vector<std::pair<std::string, Value>> look;
+        for (auto& e : DumpVars((int32_t)pr.asNumber()))
+        {
+            if (!g_lead.lookVars.count(e.name) || (e.type != VT_REAL && e.type != VT_STRING))
+                continue;
+            Value v;
+            v.valid = true;
+            v.isStr = e.type == VT_STRING;
+            v.num = e.num;
+            v.str = e.str;
+            look.emplace_back(e.name, v);
+        }
+        if (look.empty())
+            return;
+        g_lead.look = look;
+        std::ofstream f(LeaderFile());
+        f << "#look2\n";
+        char num[64];
+        for (auto& [name, v] : look)
+        {
+            if (v.isStr)
+            {
+                std::string s; // names/titles can hold line breaks: escape them so each value stays on one line
+                for (char c : v.str)
+                {
+                    if (c == '\n') s += "\\n";
+                    else if (c == '\r') s += "\\r";
+                    else if (c == '\\') s += "\\\\";
+                    else s += c;
+                }
+                f << name << "\tS\t" << s << "\n";
+            }
+            else
+            {
+                snprintf(num, sizeof(num), "%.17g", v.num);
+                f << name << "\tR\t" << num << "\n";
+            }
+        }
+    }
+
+    void SetupLeaderLook()
+    {
+        g_findInstance = LocateFindInstance();
+        g_lead.script_execute = gm::Find("script_execute");
+        g_lead.room_goto = gm::Find("room_goto");
+        g_lead.instance_deactivate_object = gm::Find("instance_deactivate_object");
+        g_lead.roomCultSettings = AssetIndex("rm_cultSettings");
+        g_lead.objLeaderPreview = AssetIndex("obj_leaderPreview");
+        g_lead.objLeader = AssetIndex("obj_leader");
+        g_lead.scrLeaderCreate = AssetIndex("scr_leaderCreate");
+        g_lead.objMainMenu = AssetIndex("obj_newGameButton");
+        g_lead.scrPalette = AssetIndex("scr_reload_colour_palette");
+        for (auto name : kCultSettingsHide)
+        {
+            int idx = AssetIndex(name);
+            if (idx >= 0)
+                g_lead.hideObjs.push_back(idx);
+        }
+        for (auto name : kCultSettingsInvisible)
+        {
+            int idx = AssetIndex(name);
+            if (idx >= 0)
+                g_lead.invisibleObjs.push_back(idx);
+        }
+        for (auto name : kCultControls)
+        {
+            int idx = AssetIndex(name);
+            if (idx >= 0)
+                g_lead.cultObjs.push_back(idx);
+        }
+        std::ifstream f(g_dir + "leader_look_vars.txt");
+        std::string line;
+        while (std::getline(f, line))
+            if (!(line = Trim(line)).empty())
+                g_lead.lookVars.insert(line);
+        LoadLeaderLook();
+        g_lead.ready = g_findInstance && g_lead.script_execute && g_lead.room_goto && g_lead.instance_deactivate_object &&
+            g_lead.roomCultSettings >= 0 && g_lead.objLeaderPreview >= 0 && g_lead.objLeader >= 0 &&
+            g_lead.scrLeaderCreate >= 0 && g_lead.objMainMenu >= 0 && !g_lead.lookVars.empty();
+        Log("guest leader look: %s (FindInstance %p, %zu look vars, saved design: %zu values)\n",
+            g_lead.ready ? "ready" : "UNAVAILABLE", (void*)g_findInstance, g_lead.lookVars.size(), g_lead.look.size());
+    }
+
+    // Client, main menu: open the trimmed-down customisation room the first time (no saved design) or on F6.
+    void ClientLeaderEditor(bool inGame, bool f6)
+    {
+        if (!g_lead.ready || g_cfg.isHost)
+            return;
+        bool inEditor = CountOf(g_lead.objLeaderPreview) > 0;
+        // Only from the main menu once it has settled: earlier (splash/boot) the UI globals the customisation
+        // room needs don't exist yet and its Create events fail.
+        static DWORD menuSince = 0;
+        bool atMenu = !inGame && !inEditor && CountOf(g_lead.objMainMenu) > 0;
+        if (!atMenu)
+            menuSince = 0;
+        else if (!menuSince)
+            menuSince = GetTickCount();
+        bool menuSettled = atMenu && GetTickCount() - menuSince > 2000;
+        // First time: wait for the host's save (it carries the cult to show as a guide), at most 20 s.
+        bool firstTimeReady = g_saveReceived || (menuSince && GetTickCount() - menuSince > 20000);
+        if (!g_lead.editing && menuSettled && (f6 || (g_lead.look.empty() && !g_lead.promptedOnce && firstTimeReady)))
+        {
+            g_lead.promptedOnce = true;
+            g_lead.editing = true;
+            g_lead.sawEditor = false;
+            LoadHostCult();
+            // Host's cult (locked) and the host leader's clothes (a starting point) before the room's Create
+            // events read them.
+            for (auto& [name, v] : g_lead.hostCult)
+                WriteGlobal(name, v);
+            if (g_lead.look.empty())
+                for (auto& [name, v] : g_lead.hostStart)
+                    WriteGlobal(name, v);
+            // The customisation room expects the UI colour palette that the game only sets up once a game starts
+            // (cont_main → scr_reload_colour_palette). Run it first, in the context of the menu's own button.
+            if (g_lead.scrPalette >= 0)
+            {
+                RValue fa[2] = { gm::Real(g_lead.objMainMenu), gm::Real(0) };
+                RValue btn = gm::Call(g_api.instance_find, 2, fa);
+                gm::CInstance* self = btn.isNumber() ? g_findInstance((int)btn.asNumber()) : nullptr;
+                if (self)
+                {
+                    RValue sargs[1] = { gm::Real(g_lead.scrPalette) };
+                    RValue res = gm::Undefined();
+                    Crumb("scr_reload_colour_palette before leader editor");
+                    g_lead.script_execute(&res, self, self, 1, sargs);
+                }
+            }
+            RValue r = gm::Real(g_lead.roomCultSettings);
+            gm::Call(g_lead.room_goto, 1, &r);
+            Log("leader editor: opened\n");
+            return;
+        }
+        if (!g_lead.editing)
+            return;
+        if (inEditor)
+        {
+            if (!g_lead.sawEditor && !g_lead.hostCult.empty())
+            {
+                // The room's Create derived its own indices from the host's values: lock those too.
+                for (auto name : { "currentOutfit", "currentHat", "outfitColourNumber", "hatColourNumber" })
+                {
+                    Value v = ReadGlobal(name);
+                    if (v.valid)
+                        g_lead.hostCult.emplace_back(name, v);
+                }
+            }
+            g_lead.sawEditor = true;
+            for (int obj : g_lead.hideObjs)
+            {
+                RValue a = gm::Real(obj);
+                gm::Call(g_lead.instance_deactivate_object, 1, &a);
+            }
+            if (!g_lead.hostCult.empty())
+            {
+                // Read-only guide: whatever the guest clicks in the cult panels snaps back to the host's choice.
+                for (auto& [name, v] : g_lead.hostCult)
+                    WriteGlobal(name, v);
+            }
+            else
+            {
+                for (int obj : g_lead.cultObjs)
+                {
+                    RValue a = gm::Real(obj);
+                    gm::Call(g_lead.instance_deactivate_object, 1, &a);
+                }
+            }
+            for (int obj : g_lead.hostCult.empty() ? g_lead.invisibleObjs : std::vector<int>{})
+            {
+                for (int i = 0, n = CountOf(obj); i < n; i++)
+                {
+                    RValue fa[2] = { gm::Real(obj), gm::Real(i) };
+                    RValue id = gm::Call(g_api.instance_find, 2, fa);
+                    if (id.isNumber())
+                        InstSet((int32_t)id.asNumber(), "visible", 0);
+                }
+            }
+            static DWORD lastCapture = 0;
+            if (GetTickCount() - lastCapture > 300)
+            {
+                lastCapture = GetTickCount();
+                CaptureLeaderLook(); // keep the latest choice: leaving the room may reset the globals
+            }
+        }
+        else if (g_lead.sawEditor)
+        {
+            g_lead.editing = false;
+            Log("leader editor: closed, design saved (%zu values)\n", g_lead.look.size());
+        }
+    }
+
+    // Client, in game: give the shared leader the guest's look on this screen only.
+    void ClientApplyLeaderLook()
+    {
+        if (!g_lead.ready || g_cfg.isHost || g_lead.look.empty())
+            return;
+        RValue args[2] = { gm::Real(g_lead.objLeader), gm::Real(0) };
+        RValue r = gm::Call(g_api.instance_find, 2, args);
+        if (!r.isNumber())
+            return;
+        int32_t leader = (int32_t)r.asNumber();
+        if (leader < 0 || leader == g_lead.appliedTo || !g_localToHost.count(leader))
+            return;
+        // Just the variables the game itself computed for the design (no game code is run here), plus the
+        // drawn copies the leader derives from them (scr_leaderCreate / scr_setBodyVariables do this in game:
+        // body = staffBody, hat = staffHat, face = faceNormal...), which the preview doesn't carry.
+        Crumb("applying guest look to leader #%d", leader);
+        auto set = [&](const std::string& name, const Value& v) {
+            gm::RefString rs;
+            RValue args[3] = { gm::Real(leader), gm::TempString(rs, name.c_str()),
+                v.isStr ? gm::PersistentString(v.str) : gm::Real(v.num) };
+            gm::Call(g_api.variable_instance_set, 3, args);
+        };
+        static const std::pair<const char*, const char*> derived[] = { { "staffBody", "body" },
+            { "staffBodyRear", "bodyRear" }, { "staffHat", "hat" }, { "staffHatRear", "hatRear" },
+            { "faceNormal", "face" } };
+        std::unordered_set<std::string> present;
+        for (auto& [name, v] : g_lead.look)
+        {
+            set(name, v);
+            present.insert(name);
+        }
+        for (auto& [from, to] : derived)
+        {
+            if (present.count(to))
+                continue; // the game computed it itself (e.g. hair swapped under a hat): keep that
+            for (auto& [name, v] : g_lead.look)
+                if (name == from)
+                    set(to, v);
+        }
+        g_lead.appliedTo = leader;
+        Log("leader look: applied the guest's design to leader #%d\n", leader);
+    }
+
+    // Client: host updates must not undo the guest's look on the leader, nor may it be reported back.
+    bool IsProtectedLookVar(int32_t local, const std::string& name)
+    {
+        return local == g_lead.appliedTo && g_lead.lookVars.count(name) > 0;
+    }
+
+    void StripProtectedLook(int32_t local, std::vector<VarEntry>& es)
+    {
+        if (local != g_lead.appliedTo)
+            return;
+        es.erase(std::remove_if(es.begin(), es.end(), [&](const VarEntry& e) { return g_lead.lookVars.count(e.name) > 0; }),
+            es.end());
+    }
+
     // ---------------------------------------------------------------- save transfer
 
     // "auto": the most recently written game save — what the main menu's "Continuar" loads.
@@ -1811,6 +2286,7 @@ namespace
                 g_hostToLocal.clear();
                 g_localToHost.clear();
                 g_clientVarKnown.clear();
+                g_lead.appliedTo = -1;
                 g_engineVarNames.clear();
                 g_npcLocals.clear();
                 g_clientCreatePending.clear();
@@ -1954,14 +2430,17 @@ namespace
         }
         else
         {
-            if (!connected) state = L"conectando con el anfitrión…";
+            if (g_lead.editing) state = L"diseña tu líder y pulsa «Atrás» para guardarlo";
+            else if (!connected) state = L"conectando con el anfitrión…";
             else if (g_syncOn) state = L"jugando juntos";
             else if (g_reportedInGame == 1) state = L"esperando a que el anfitrión cargue su partida…";
             else if (g_saveReceived) state = L"partida recibida · «Cargar partida» → ranura 5";
             else state = L"conectado · esperando la partida del anfitrión…";
         }
+        bool menuHint = !g_cfg.isHost && g_lead.ready && !g_lead.editing && !g_syncOn && g_reportedInGame != 1;
         wchar_t t[256];
-        _snwprintf(t, 256, L"Honey, I Joined a Cult  [HoneyCoop %ls: %ls]", g_cfg.isHost ? L"anfitrión" : L"invitado", state);
+        _snwprintf(t, 256, L"Honey, I Joined a Cult  [HoneyCoop %ls: %ls]%ls", g_cfg.isHost ? L"anfitrión" : L"invitado", state,
+            menuHint ? L"  (F6 = cambiar tu líder)" : L"");
         t[255] = 0;
         std::string key(reinterpret_cast<const char*>(t), wcslen(t) * sizeof(wchar_t));
         if (g_lastTitle != key)
@@ -2032,6 +2511,7 @@ namespace
             if (g_cursorSpriteAsset < 0)
                 g_cursorSpriteAsset = AssetIndex("spr_mouseCursor_standard");
             Log("cursor sprite: %d\n", g_cursorSpriteAsset);
+            SetupLeaderLook();
             if (g_cursorSpriteAsset < 0)
                 g_cur.ok = false;
             Log("in-game markers: obj_timer -> %d, cont_load -> %d, cont_loader_parent -> %d\n",
@@ -2078,6 +2558,15 @@ namespace
             }
         }
 
+        // The guest's leader editor works in the menu, connected or not.
+        bool f6 = KeyPressed(VK_F6);
+        static DWORD lastEditorCheck = 0;
+        if (f6 || now - lastEditorCheck > 200)
+        {
+            lastEditorCheck = now;
+            ClientLeaderEditor(CountOf(g_timerObj) > 0, f6);
+        }
+
         if (KeyPressed(VK_F8))
             SetSync(!g_syncOn, true);
         if (g_cfg.isHost && KeyPressed(VK_F7) && g_link.Connected())
@@ -2106,6 +2595,15 @@ namespace
         }
         if (!g_cfg.isHost && g_cfg.syncGlobals)
             ClientTrackInput();
+        if (!g_cfg.isHost)
+        {
+            static DWORD lastLook = 0;
+            if (now - lastLook > 500)
+            {
+                lastLook = now;
+                ClientApplyLeaderLook();
+            }
+        }
         if (g_cur.ok)
         {
             static DWORD lastCursor = 0;
@@ -2222,6 +2720,9 @@ namespace
         LoadGlobalNames();
 
         AddVectoredExceptionHandler(0, CrashLogger);
+        // Aurie opens a debug console before loading us; hide it at once so players never see a black window.
+        if (HWND console = GetConsoleWindow())
+            ShowWindow(console, SW_HIDE);
         char why[160];
         bool located = gm::LocateFunctionTable(why, sizeof(why));
         Log("function table: %s (%s)\n", located ? "located by pattern" : "NOT located, using built-in addresses", why);

@@ -104,6 +104,24 @@ function Get-MyIPs {
     return $out
 }
 
+# Runs a console program without ever showing a console window (the launcher itself has none, so Windows
+# would otherwise open a black window for each one), keeping the launcher window responsive meanwhile.
+function Invoke-Hidden([string]$exe, [string[]]$arguments) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = ($arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+    $psi.CreateNoWindow = $true
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['PATH'] = $env:PATH
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    while (-not $p.WaitForExit(100)) { [System.Windows.Forms.Application]::DoEvents() }
+    return $outTask.Result + $errTask.Result
+}
+
 function Install-Or-Update([System.Windows.Forms.Label]$status) {
     New-Item -ItemType Directory -Force -Path $Home_ | Out-Null
     $src = Find-SteamGame
@@ -115,14 +133,14 @@ function Install-Or-Update([System.Windows.Forms.Label]$status) {
     if ($needCopy) {
         $status.Text = 'Copiando el juego (solo la primera vez, ~550 MB)...'; [System.Windows.Forms.Application]::DoEvents()
         New-Item -ItemType Directory -Force -Path $GameDir | Out-Null
-        robocopy $src $GameDir /E /NFL /NDL /NJH /NJS /NP /XD mods | Out-Null
+        Invoke-Hidden 'robocopy.exe' @($src, $GameDir, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD', 'mods') | Out-Null
         Set-Content -Path (Join-Path $GameDir 'steam_appid.txt') -Value $AppId -Encoding ascii -NoNewline
         Copy-Item (Join-Path $Files 'AurieCore-x86.dll') $GameDir -Force
 
         $status.Text = 'Aplicando el parche...'; [System.Windows.Forms.Application]::DoEvents()
         Copy-Item $srcExe $GameExe -Force
         $env:PATH = "$Files;$env:PATH"   # AurieDeploy32 needs libc++.dll / libunwind.dll from here
-        $out = & (Join-Path $Files 'AurieDeploy32.exe') $GameExe (Join-Path $GameDir 'AurieCore-x86.dll') install 2>&1 | Out-String
+        $out = Invoke-Hidden (Join-Path $Files 'AurieDeploy32.exe') @($GameExe, (Join-Path $GameDir 'AurieCore-x86.dll'), 'install')
         if ($out -notmatch 'File saved successfully') { throw "El parche falló:`n$out" }
         Set-Content -Path $Marker -Value $stamp -Encoding utf8
     }
@@ -135,6 +153,7 @@ function Install-Or-Update([System.Windows.Forms.Label]$status) {
     Copy-Item (Join-Path $Files 'handles.txt') $CfgDir -Force
     Copy-Item (Join-Path $Files 'engine_globals.txt') $CfgDir -Force
     Copy-Item (Join-Path $Files 'cursor.png') $CfgDir -Force
+    Copy-Item (Join-Path $Files 'leader_look_vars.txt') $CfgDir -Force
 }
 
 function Write-Config([bool]$isHost, [string]$ip) {

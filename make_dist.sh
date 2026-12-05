@@ -12,7 +12,7 @@ mkdir -p "$P/files"
 # PowerShell 5.1 reads BOM-less scripts as ANSI: add a UTF-8 BOM so accents survive.
 printf '\357\273\277' > "$P/HoneyCoop-Launcher.ps1"
 cat launcher/HoneyCoop-Launcher.ps1 >> "$P/HoneyCoop-Launcher.ps1"
-cp out/honeycoop.dll data/globals.txt data/handles.txt data/engine_globals.txt data/cursor.png "$P/files/"
+cp out/honeycoop.dll data/globals.txt data/handles.txt data/engine_globals.txt data/cursor.png data/leader_look_vars.txt "$P/files/"
 cp ../AurieCore-x86-ORIGINAL-backup.dll "$P/files/AurieCore-x86.dll"
 cp ../HoneyCultTest/AurieDeploy32.exe "$P/files/"
 cp "$B/i686-w64-mingw32/bin/libc++.dll" "$B/i686-w64-mingw32/bin/libunwind.dll" "$P/files/"
