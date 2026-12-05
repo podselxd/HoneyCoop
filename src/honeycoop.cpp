@@ -33,6 +33,8 @@ namespace
         int varInstancesPerTick = 4;
         bool cursorNeedsFocus = true;
         double cursorDrawOffset = 0;
+        std::string playerName;           // shown under this player's cursor on the other screen
+        uint32_t cursorRgb = 0xFFFFFFFF;  // 0xRRGGBB; default: host orange, guest light blue
         int globalDsPerTick = 8;
         int globalsPerTick = 1500;
         int globalsIntervalMs = 100;
@@ -133,6 +135,8 @@ namespace
             else if (k == "var_instances_per_tick") g_cfg.varInstancesPerTick = std::max(1, atoi(v.c_str()));
             else if (k == "cursor_needs_focus") g_cfg.cursorNeedsFocus = atoi(v.c_str()) != 0;
             else if (k == "cursor_draw_offset") g_cfg.cursorDrawOffset = atof(v.c_str());
+            else if (k == "player_name") g_cfg.playerName = v.substr(0, 40);
+            else if (k == "cursor_color") g_cfg.cursorRgb = (uint32_t)strtoul(v.c_str(), nullptr, 16) & 0xFFFFFF;
             else if (k == "global_ds_per_tick") g_cfg.globalDsPerTick = std::max(1, atoi(v.c_str()));
             else if (k == "globals_per_tick") g_cfg.globalsPerTick = std::max(1, atoi(v.c_str()));
             else if (k == "globals_interval_ms") g_cfg.globalsIntervalMs = std::max(10, atoi(v.c_str()));
@@ -1603,6 +1607,154 @@ namespace
     double g_remoteX = 0, g_remoteY = 0;
     bool g_remoteVisible = false;
     DWORD g_remoteAt = 0;
+    uint32_t g_remoteRgb = 0xFFFFFFFF;  // the other player's chosen colour (0xRRGGBB), unset until they send it
+    std::string g_remoteName;           // the other player's name, drawn under their cursor
+    uint32_t g_remoteRgbForName = 0;
+    bool g_nameDirty = false;
+    double g_appliedBlend = -1;
+    int g_nameSprite = -1, g_nameElemSprite = -1, g_nameFileNo = 0;
+    double g_nameElem = -1;
+
+    uint32_t DefaultRgb(bool host) { return host ? 0xFFA040 : 0x78C8FF; } // host orange, guest light blue
+    uint32_t MyRgb() { return g_cfg.cursorRgb != 0xFFFFFFFF ? g_cfg.cursorRgb : DefaultRgb(g_cfg.isHost); }
+    double ToGmColour(uint32_t rgb) // GameMaker colours are BGR
+    {
+        return (double)(((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16));
+    }
+
+    // Minimal PNG writer (stored deflate blocks): enough for the small name label sprite.
+    uint32_t Crc32(const uint8_t* p, size_t n, uint32_t c = 0xFFFFFFFF)
+    {
+        static uint32_t table[256];
+        static bool init = false;
+        if (!init)
+        {
+            for (uint32_t i = 0; i < 256; i++)
+            {
+                uint32_t v = i;
+                for (int k = 0; k < 8; k++) v = (v & 1) ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+                table[i] = v;
+            }
+            init = true;
+        }
+        for (size_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+        return c;
+    }
+
+    bool WritePng(const std::string& path, int w, int h, const std::vector<uint8_t>& rgba)
+    {
+        std::vector<uint8_t> raw;
+        for (int y = 0; y < h; y++)
+        {
+            raw.push_back(0);
+            raw.insert(raw.end(), rgba.begin() + (size_t)y * w * 4, rgba.begin() + (size_t)(y + 1) * w * 4);
+        }
+        std::vector<uint8_t> z = { 0x78, 0x01 };
+        size_t pos = 0;
+        do
+        {
+            size_t n = std::min<size_t>(65535, raw.size() - pos);
+            bool last = pos + n == raw.size();
+            z.push_back(last ? 1 : 0);
+            z.push_back(n & 0xFF); z.push_back(n >> 8);
+            z.push_back(~n & 0xFF); z.push_back((~n >> 8) & 0xFF);
+            z.insert(z.end(), raw.begin() + pos, raw.begin() + pos + n);
+            pos += n;
+        } while (pos < raw.size());
+        uint32_t a = 1, b = 0;
+        for (uint8_t c : raw) { a = (a + c) % 65521; b = (b + a) % 65521; }
+        uint32_t adler = (b << 16) | a;
+        for (int i = 3; i >= 0; i--) z.push_back((adler >> (i * 8)) & 0xFF);
+
+        std::vector<uint8_t> out = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+        auto be32 = [](std::vector<uint8_t>& v, uint32_t x) { for (int i = 3; i >= 0; i--) v.push_back((x >> (i * 8)) & 0xFF); };
+        auto chunk = [&](const char* type, const std::vector<uint8_t>& data)
+        {
+            be32(out, (uint32_t)data.size());
+            std::vector<uint8_t> td(type, type + 4);
+            td.insert(td.end(), data.begin(), data.end());
+            out.insert(out.end(), td.begin(), td.end());
+            be32(out, Crc32(td.data(), td.size()) ^ 0xFFFFFFFF);
+        };
+        std::vector<uint8_t> ihdr;
+        be32(ihdr, w); be32(ihdr, h);
+        ihdr.insert(ihdr.end(), { 8, 6, 0, 0, 0 });
+        chunk("IHDR", ihdr);
+        chunk("IDAT", z);
+        chunk("IEND", {});
+        FILE* f = fopen(path.c_str(), "wb");
+        if (!f) return false;
+        fwrite(out.data(), 1, out.size(), f);
+        fclose(f);
+        return true;
+    }
+
+    // Renders the name in the player's colour with a dark outline, transparent elsewhere.
+    bool RenderNamePng(const std::string& path, const std::string& utf8, uint32_t rgb)
+    {
+        int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+        if (n <= 1) return false;
+        std::wstring text(n - 1, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, text.data(), n);
+        HDC dc = CreateCompatibleDC(nullptr);
+        HFONT font = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+        const int pad = 3;
+        int w = sz.cx + pad * 2, h = sz.cy + pad * 2;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        std::vector<uint8_t> mask((size_t)w * h);
+        if (bmp && bits)
+        {
+            HGDIOBJ oldBmp = SelectObject(dc, bmp);
+            memset(bits, 0, (size_t)w * h * 4);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            TextOutW(dc, pad, pad, text.c_str(), (int)text.size());
+            GdiFlush();
+            for (size_t i = 0; i < mask.size(); i++) mask[i] = static_cast<uint8_t*>(bits)[i * 4 + 1];
+            SelectObject(dc, oldBmp);
+            DeleteObject(bmp);
+        }
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+        DeleteDC(dc);
+        if (!bmp) return false;
+
+        double cr = (rgb >> 16) & 0xFF, cg = (rgb >> 8) & 0xFF, cb = rgb & 0xFF;
+        const double dr = 25, dg = 18, db = 30; // outline
+        std::vector<uint8_t> rgba((size_t)w * h * 4);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                double a = mask[(size_t)y * w + x] / 255.0, o = 0;
+                for (int dy = -2; dy <= 2; dy++)
+                    for (int dx = -2; dx <= 2; dx++)
+                    {
+                        int xx = x + dx, yy = y + dy;
+                        if (dx * dx + dy * dy > 5 || xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                        o = std::max(o, mask[(size_t)yy * w + xx] / 255.0);
+                    }
+                double ob = o * (1 - a), al = a + ob;
+                uint8_t* p = &rgba[((size_t)y * w + x) * 4];
+                if (al > 0)
+                {
+                    p[0] = (uint8_t)((cr * a + dr * ob) / al);
+                    p[1] = (uint8_t)((cg * a + dg * ob) / al);
+                    p[2] = (uint8_t)((cb * a + db * ob) / al);
+                }
+                p[3] = (uint8_t)(al * 255);
+            }
+        return WritePng(path, w, h, rgba);
+    }
 
     void ResolveCursorApi()
     {
@@ -1641,6 +1793,8 @@ namespace
         w.f64(y.isNumber() ? y.asNumber() : 0);
         // Only shown while that player actually has the game in front (option off for two copies on one PC).
         w.u8(!g_cfg.cursorNeedsFocus || pid == GetCurrentProcessId() ? 1 : 0);
+        w.u32(MyRgb());              // older versions ignore these trailing fields
+        w.str(g_cfg.playerName);
         g_link.Send(net::MSG_CURSOR, w.buf);
     }
 
@@ -1655,6 +1809,18 @@ namespace
         g_remoteY = y;
         g_remoteVisible = visible;
         g_remoteAt = GetTickCount();
+        uint32_t rgb = r.u32();
+        std::string name = r.str();
+        if (r.ok())
+        {
+            g_remoteRgb = rgb & 0xFFFFFF;
+            if (name != g_remoteName || (!name.empty() && rgb != g_remoteRgbForName))
+            {
+                g_remoteName = name;
+                g_remoteRgbForName = rgb;
+                g_nameDirty = true;
+            }
+        }
         static DWORD lastLog = 0;
         if (GetTickCount() - lastLog > 5000)
         {
@@ -1678,6 +1844,7 @@ namespace
                 Log("cursor: layer_create -> %g (kind %u)\n", g_cursorLayer, id.kind());
             if (g_cursorLayer < 0)
                 return;
+            g_nameElem = -1;
         }
         RValue exArgs[2] = { gm::Real(g_cursorLayer), gm::Real(g_cursorElem) };
         if (g_cursorElem < 0 || !IsTrue(gm::Call(g_cur.layer_sprite_exists, 2, exArgs)))
@@ -1691,19 +1858,68 @@ namespace
                     g_cursorSpriteAsset, g_cursorElem, id.kind());
             if (g_cursorElem < 0)
                 return;
-            // GameMaker colours are BGR: the guest's cursor light blue (RGB 120,200,255), the host's orange.
-            double colour = g_cfg.isHost ? 16769144.0 /* guest: light blue */ : 4235519.0 /* host: c_orange */;
+            g_appliedBlend = -1;
+        }
+        // The cursor wears the colour the other player picked (defaults: guest light blue, host orange).
+        double colour = ToGmColour(g_remoteRgb != 0xFFFFFFFF ? g_remoteRgb : DefaultRgb(!g_cfg.isHost));
+        if (colour != g_appliedBlend)
+        {
             RValue bargs[2] = { gm::Real(g_cursorElem), gm::Real(colour) };
             gm::Call(g_cur.layer_sprite_blend, 2, bargs);
+            g_appliedBlend = colour;
         }
+
+        // Name label: a sprite made from text (no draw event of our own to draw text in).
+        static gm::TRoutine sprite_add = gm::Find("sprite_add");
+        static gm::TRoutine sprite_delete = gm::Find("sprite_delete");
+        static gm::TRoutine layer_sprite_destroy = gm::Find("layer_sprite_destroy");
+        if (g_nameDirty && sprite_add)
+        {
+            g_nameDirty = false;
+            int old = g_nameSprite;
+            g_nameSprite = -1;
+            if (!g_remoteName.empty())
+            {
+                std::string png = g_dir + "peer_name" + std::to_string(g_nameFileNo++ % 2) + ".png";
+                if (RenderNamePng(png, g_remoteName, g_remoteRgbForName & 0xFFFFFF))
+                {
+                    RValue args[6] = { gm::PersistentString(png), gm::Real(1), gm::Real(0), gm::Real(0), gm::Real(0), gm::Real(0) };
+                    RValue spr = gm::Call(sprite_add, 6, args);
+                    if (spr.isNumber() && spr.asNumber() >= 0)
+                        g_nameSprite = (int)spr.asNumber();
+                }
+            }
+            if (g_nameElem >= 0 && layer_sprite_destroy)
+            {
+                RValue d = gm::Real(g_nameElem);
+                gm::Call(layer_sprite_destroy, 1, &d);
+            }
+            g_nameElem = -1;
+            if (old >= 0 && sprite_delete)
+            {
+                RValue d = gm::Real(old);
+                gm::Call(sprite_delete, 1, &d);
+            }
+            Log("cursor: peer name \"%s\" -> sprite %d\n", g_remoteName.c_str(), g_nameSprite);
+        }
+        if (g_nameSprite >= 0)
+        {
+            RValue ex[2] = { gm::Real(g_cursorLayer), gm::Real(g_nameElem) };
+            if (g_nameElem < 0 || g_nameElemSprite != g_nameSprite || !IsTrue(gm::Call(g_cur.layer_sprite_exists, 2, ex)))
+            {
+                RValue args[4] = { gm::Real(g_cursorLayer), gm::Real(-100000), gm::Real(-100000), gm::Real(g_nameSprite) };
+                RValue id = gm::Call(g_cur.layer_sprite_create, 4, args);
+                g_nameElem = id.isNumber() ? id.asNumber() : -1;
+                g_nameElemSprite = g_nameSprite;
+            }
+        }
+        bool hasName = g_nameSprite >= 0 && g_nameElem >= 0;
+
         bool show = g_remoteVisible && GetTickCount() - g_remoteAt < 1500;
         double off = g_cfg.cursorDrawOffset; // testing two copies on one PC: both read the same physical mouse
-        RValue xa[2] = { gm::Real(g_cursorElem), gm::Real(show ? g_remoteX + off : -100000) };
-        RValue ya[2] = { gm::Real(g_cursorElem), gm::Real(show ? g_remoteY + off : -100000) };
-        gm::Call(g_cur.layer_sprite_x, 2, xa);
-        gm::Call(g_cur.layer_sprite_y, 2, ya);
 
         // Same on-screen size as a normal cursor whatever the camera zoom: scale by view width / window width.
+        double scale = 1;
         if (show && g_cur.layer_sprite_xscale && g_cur.layer_sprite_yscale && g_cur.view_get_camera &&
             g_cur.camera_get_view_width && g_cur.window_get_width)
         {
@@ -1713,11 +1929,26 @@ namespace
             RValue ww = gm::Call(g_cur.window_get_width, 0, nullptr);
             if (vw.isNumber() && ww.isNumber() && ww.asNumber() > 0 && vw.asNumber() > 0)
             {
-                double scale = vw.asNumber() / ww.asNumber();
-                RValue sx[2] = { gm::Real(g_cursorElem), gm::Real(scale) };
-                gm::Call(g_cur.layer_sprite_xscale, 2, sx);
-                gm::Call(g_cur.layer_sprite_yscale, 2, sx);
+                scale = vw.asNumber() / ww.asNumber();
+                for (double e : { g_cursorElem, hasName ? g_nameElem : -1.0 })
+                {
+                    if (e < 0) continue;
+                    RValue sx[2] = { gm::Real(e), gm::Real(scale) };
+                    gm::Call(g_cur.layer_sprite_xscale, 2, sx);
+                    gm::Call(g_cur.layer_sprite_yscale, 2, sx);
+                }
             }
+        }
+        RValue xa[2] = { gm::Real(g_cursorElem), gm::Real(show ? g_remoteX + off : -100000) };
+        RValue ya[2] = { gm::Real(g_cursorElem), gm::Real(show ? g_remoteY + off : -100000) };
+        gm::Call(g_cur.layer_sprite_x, 2, xa);
+        gm::Call(g_cur.layer_sprite_y, 2, ya);
+        if (hasName)
+        {
+            RValue nx[2] = { gm::Real(g_nameElem), gm::Real(show ? g_remoteX + off + 14 * scale : -100000) };
+            RValue ny[2] = { gm::Real(g_nameElem), gm::Real(show ? g_remoteY + off + 22 * scale : -100000) };
+            gm::Call(g_cur.layer_sprite_x, 2, nx);
+            gm::Call(g_cur.layer_sprite_y, 2, ny);
         }
     }
 

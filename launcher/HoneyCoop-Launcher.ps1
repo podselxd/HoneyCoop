@@ -160,7 +160,33 @@ function Install-Or-Update([System.Windows.Forms.Label]$status) {
     Copy-Item (Join-Path $Files 'leader_look_vars.txt') $CfgDir -Force
 }
 
-function Write-Config([bool]$isHost, [string]$ip) {
+# The IP to invite with: a VPN one (Radmin 26.x, Tailscale 100.x), else the home network's (the adapter with
+# the internet route, 192.168.x / 10.x), never a virtual adapter (WSL, Hyper-V, VirtualBox, VMware).
+function Get-BestIP {
+    $gw = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object { $_.InterfaceIndex })
+    $cands = @()
+    foreach ($a in Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue) {
+        $ip = $a.IPAddress
+        if ($ip -like '127.*' -or $ip -like '169.254.*') { continue }
+        $score = 0
+        if ($ip -like '26.*') { $score = 100 }
+        elseif ($ip -like '100.*') { $score = 90 }
+        else {
+            if ($a.InterfaceAlias -match 'vEthernet|WSL|Hyper-V|VirtualBox|VMware|Loopback|Bluetooth') { $score = 1 }
+            else {
+                $score = 10
+                if ($ip -like '192.168.*') { $score += 30 } elseif ($ip -like '10.*') { $score += 20 }
+                if ($gw -contains $a.InterfaceIndex) { $score += 40 }
+            }
+        }
+        $cands += [pscustomobject]@{ IP = $ip; Score = $score }
+    }
+    $top = $cands | Sort-Object Score -Descending | Select-Object -First 1
+    if ($top) { return $top.IP }
+    return $null
+}
+
+function Write-Config([bool]$isHost, [string]$ip, [string]$name, [string]$color) {
     $role = if ($isHost) { 'host' } else { 'client' }
     $lines = @(
         '[coop]',
@@ -173,10 +199,13 @@ function Write-Config([bool]$isHost, [string]$ip) {
         'client_destroy_extra=1',
         'auto_sync=1',
         'share_save=auto',
-        'receive_save_as=SaveGame5.sav'
+        'receive_save_as=SaveGame5.sav',
+        "player_name=$name"
     )
-    Set-Content -Path $Ini -Value $lines -Encoding ascii
-    Set-Content -Path $Settings -Value "$role`n$ip" -Encoding utf8
+    if ($color) { $lines += "cursor_color=$color" }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($Ini, [string[]]$lines, $utf8)
+    [System.IO.File]::WriteAllLines($Settings, [string[]]@($role, $ip, $name, $color), $utf8)
 }
 
 function Start-SteamIfNeeded([System.Windows.Forms.Label]$status) {
@@ -229,7 +258,7 @@ $logoPng = Join-Path $Here 'logo.png'
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "HoneyCoop $Version"
-$form.ClientSize = New-Object System.Drawing.Size(560, 560)
+$form.ClientSize = New-Object System.Drawing.Size(560, 600)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
@@ -279,12 +308,45 @@ function New-RoleCard([string]$head, [string]$text, [int]$x) {
 $rbHost = New-RoleCard 'Ser anfitrión' 'mi partida, yo invito' 20
 $rbJoin = New-RoleCard 'Unirme' 'a la partida de otra persona' 290
 
+# your name and cursor colour, as your partner sees them
+$nameLabel = New-Object System.Windows.Forms.Label
+$nameLabel.Text = 'Tu nombre'; $nameLabel.ForeColor = $cMuted
+$nameLabel.Location = '22,222'; $nameLabel.AutoSize = $true
+$form.Controls.Add($nameLabel)
+$nameBox = New-Object System.Windows.Forms.TextBox
+$nameBox.Location = '110,218'; $nameBox.Width = 170; $nameBox.Font = New-Font 11; $nameBox.MaxLength = 20
+$nameBox.BackColor = $cCard; $nameBox.ForeColor = $cText; $nameBox.BorderStyle = 'FixedSingle'
+$form.Controls.Add($nameBox)
+$colLabel = New-Object System.Windows.Forms.Label
+$colLabel.Text = 'Cursor'; $colLabel.ForeColor = $cMuted
+$colLabel.Location = '296,222'; $colLabel.AutoSize = $true
+$form.Controls.Add($colLabel)
+$script:cursorColor = ''
+$swatches = @()
+$palette = @('FFA040', '78C8FF', 'FF6EB4', '7CE07C', 'B48CFF', 'FF5050')
+for ($i = 0; $i -lt $palette.Count; $i++) {
+    $hex = $palette[$i]
+    $sw = New-Object System.Windows.Forms.Button
+    $sw.Location = "$(352 + $i * 32),217"; $sw.Size = New-Object System.Drawing.Size(28, 28)
+    $sw.FlatStyle = 'Flat'; $sw.Cursor = 'Hand'; $sw.Tag = $hex
+    $sw.BackColor = [System.Drawing.Color]::FromArgb([Convert]::ToInt32($hex, 16) -bor 0xFF000000)
+    $sw.FlatAppearance.BorderSize = 2; $sw.FlatAppearance.BorderColor = $cBg
+    $sw.Add_Click({ $script:cursorColor = $this.Tag; & $paintSwatches })
+    $form.Controls.Add($sw)
+    $swatches += $sw
+}
+$paintSwatches = {
+    foreach ($b in $swatches) {
+        $b.FlatAppearance.BorderColor = if ($b.Tag -eq $script:cursorColor) { $cText } else { $cBg }
+    }
+}
+
 $ipLabel = New-Object System.Windows.Forms.Label
 $ipLabel.Text = 'IP del anfitrión'; $ipLabel.ForeColor = $cMuted
-$ipLabel.Location = '22,222'; $ipLabel.AutoSize = $true
+$ipLabel.Location = '22,262'; $ipLabel.AutoSize = $true
 $form.Controls.Add($ipLabel)
 $ipBox = New-Object System.Windows.Forms.TextBox
-$ipBox.Location = '140,218'; $ipBox.Width = 400; $ipBox.Font = New-Font 11
+$ipBox.Location = '140,258'; $ipBox.Width = 400; $ipBox.Font = New-Font 11
 $ipBox.BackColor = $cCard; $ipBox.ForeColor = $cText; $ipBox.BorderStyle = 'FixedSingle'
 $form.Controls.Add($ipBox)
 
@@ -292,14 +354,14 @@ $info = New-Object System.Windows.Forms.TextBox
 $info.Multiline = $true; $info.ReadOnly = $true; $info.ScrollBars = 'Vertical'; $info.TabStop = $false
 $info.BorderStyle = 'None'; $info.BackColor = $cPanel; $info.ForeColor = $cText; $info.Font = New-Font 9.5
 $infoBox = New-Object System.Windows.Forms.Panel
-$infoBox.Location = '20,258'; $infoBox.Size = New-Object System.Drawing.Size(520, 196); $infoBox.BackColor = $cPanel
+$infoBox.Location = '20,298'; $infoBox.Size = New-Object System.Drawing.Size(520, 196); $infoBox.BackColor = $cPanel
 $infoBox.Padding = New-Object System.Windows.Forms.Padding(12, 10, 6, 10)
 $info.Dock = 'Fill'
 $infoBox.Controls.Add($info)
 $form.Controls.Add($infoBox)
 
 $status = New-Object System.Windows.Forms.Label
-$status.Location = '20,464'; $status.Size = New-Object System.Drawing.Size(520, 22); $status.ForeColor = $cHoney
+$status.Location = '20,504'; $status.Size = New-Object System.Drawing.Size(520, 22); $status.ForeColor = $cHoney
 $form.Controls.Add($status)
 
 function Set-FlatButton($b, $back, $fore, $hover) {
@@ -308,7 +370,7 @@ function Set-FlatButton($b, $back, $fore, $hover) {
 }
 $play = New-Object System.Windows.Forms.Button
 $play.Text = 'JUGAR'; $play.Font = New-Font 13 'Bold'
-$play.Location = '360,496'; $play.Size = New-Object System.Drawing.Size(180, 46)
+$play.Location = '360,536'; $play.Size = New-Object System.Drawing.Size(180, 46)
 Set-FlatButton $play $cHoney $cDark $cHoneyD
 $form.Controls.Add($play)
 $form.AcceptButton = $play
@@ -316,14 +378,11 @@ $form.AcceptButton = $play
 # Invite: copies a ready-to-paste message with the best IP (VPN first) for the host to send.
 $invite = New-Object System.Windows.Forms.Button
 $invite.Text = 'Invitar  (copiar mi IP)'; $invite.Font = New-Font 10.5 'Bold'
-$invite.Location = '20,496'; $invite.Size = New-Object System.Drawing.Size(210, 46)
+$invite.Location = '20,536'; $invite.Size = New-Object System.Drawing.Size(210, 46)
 Set-FlatButton $invite $cCard $cHoney ([System.Drawing.Color]::FromArgb(70, 60, 82))
 $form.Controls.Add($invite)
 $invite.Add_Click({
-    $ips = @(Get-MyIPs | ForEach-Object { ($_ -split ' ')[0] })
-    $best = $ips | Where-Object { $_ -like '26.*' } | Select-Object -First 1
-    if (-not $best) { $best = $ips | Where-Object { $_ -like '100.*' } | Select-Object -First 1 }
-    if (-not $best) { $best = $ips | Select-Object -First 1 }
+    $best = Get-BestIP
     if (-not $best) {
         [System.Windows.Forms.MessageBox]::Show('No encontré ninguna IP de red.', 'HoneyCoop', 'OK', 'Warning') | Out-Null
         return
@@ -374,7 +433,11 @@ if (Test-Path $Settings) {
     $saved = Get-Content $Settings
     if ($saved[0] -eq 'client') { $rbJoin.Checked = $true } else { $rbHost.Checked = $true }
     if ($saved.Count -gt 1) { $ipBox.Text = $saved[1] }
+    if ($saved.Count -gt 2) { $nameBox.Text = $saved[2] }
+    if ($saved.Count -gt 3) { $script:cursorColor = $saved[3] }
 } else { $rbJoin.Checked = $true }
+if (-not $nameBox.Text) { $nameBox.Text = $env:USERNAME }
+& $paintSwatches
 & $update
 $form.Add_Shown({ $play.Focus() })
 # Dark title bar to match the window (Windows 10 20H1+ / 11); ignored elsewhere.
@@ -393,7 +456,8 @@ $play.Add_Click({
             throw 'Escribe la IP del anfitrión.'
         }
         Install-Or-Update $status
-        Write-Config $rbHost.Checked $(if ($rbHost.Checked) { '0.0.0.0' } else { $ipBox.Text.Trim() })
+        $ipArg = if ($rbHost.Checked) { '0.0.0.0' } else { $ipBox.Text.Trim() }
+        Write-Config $rbHost.Checked $ipArg ($nameBox.Text.Trim() -replace '[=\r\n]', '') $script:cursorColor
         Start-SteamIfNeeded $status
         $status.Text = 'Abriendo el juego...'; [System.Windows.Forms.Application]::DoEvents()
         Start-Process $GameExe -WorkingDirectory $GameDir
