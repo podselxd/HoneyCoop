@@ -2742,6 +2742,15 @@ namespace
                     g_lead.script_execute(&res, self, self, 1, sargs);
                 }
             }
+            // Only "Nueva partida" (or the cutscene) sets this; the room's preset buttons read it in their
+            // first Draw, before we get to deactivate them.
+            if (!ReadGlobal("defaultCultNumber").valid)
+            {
+                Value zero;
+                zero.valid = true;
+                zero.num = 0;
+                WriteGlobal("defaultCultNumber", zero);
+            }
             RValue r = gm::Real(g_lead.roomCultSettings);
             gm::Call(g_lead.room_goto, 1, &r);
             Log("leader editor: opened\n");
