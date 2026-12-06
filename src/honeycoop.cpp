@@ -2426,6 +2426,10 @@ namespace
         bool haveSnapshot = false; // guest: the host's full set has arrived for this visit
         bool needFull = false;     // host: send everything on the next tick
         bool collabEditor = false; // guest: the editor was opened to design the cult together
+        bool meInIntro = false, peerInIntro = false; // the opening cutscene (rm_intro)
+        bool followIntro = false;  // guest: watching the cutscene because the host started it
+        DWORD followSince = 0, peerActiveAt = 0;
+        int objIntro = -1, objIntroText = -1, scrRoomLoad = -1, roomIntro = -1;
         std::unordered_map<std::string, Value> last;
         int objNpcPreview = -1, scrCultistCreate = -1, scrSetText = -1, roomMenu = -1;
         std::vector<std::pair<std::string, int>> boxes;
@@ -2471,7 +2475,7 @@ namespace
     void SendCult(bool full, const std::vector<std::pair<std::string, Value>>& entries)
     {
         net::Writer w;
-        w.u8(g_cultCo.meInRoom ? 1 : 0);
+        w.u8(g_cultCo.meInRoom ? 1 : g_cultCo.meInIntro ? 2 : 0);
         w.u8(full ? 1 : 0);
         w.u32((uint32_t)entries.size());
         for (auto& [name, v] : entries)
@@ -2507,10 +2511,16 @@ namespace
     void ApplyCult(const std::vector<uint8_t>& data)
     {
         net::Reader r(data);
-        bool peerIn = r.u8() != 0, full = r.u8() != 0;
+        uint8_t state = r.u8();
+        bool peerIn = state == 1, full = r.u8() != 0;
         uint32_t n = r.u32();
         if (!r.ok())
             return;
+        if (state)
+            g_cultCo.peerActiveAt = GetTickCount();
+        if ((state == 2) != g_cultCo.peerInIntro)
+            Log("cult: the other player %s the opening cutscene\n", state == 2 ? "started" : "left");
+        g_cultCo.peerInIntro = state == 2;
         if (peerIn && !g_cultCo.peerInRoom && g_cfg.isHost)
             g_cultCo.needFull = true;
         if (peerIn != g_cultCo.peerInRoom)
@@ -2567,12 +2577,24 @@ namespace
             g_cultCo.scrCultistCreate = AssetIndex("scr_cultistCreate");
             g_cultCo.scrSetText = AssetIndex("input_text_set_text");
             g_cultCo.roomMenu = AssetIndex("rm_start");
+            g_cultCo.objIntro = AssetIndex("cont_intro");
+            g_cultCo.objIntroText = AssetIndex("cont_introText");
+            g_cultCo.scrRoomLoad = AssetIndex("scr_roomLoad");
+            g_cultCo.roomIntro = AssetIndex("rm_intro");
             for (auto& [global, obj] : kCultTextBoxes)
                 g_cultCo.boxes.emplace_back(global, AssetIndex(obj));
         }
         bool inRoom = CountOf(g_lead.objLeaderPreview) > 0;
         static DWORD lastPresence = 0;
         DWORD now = GetTickCount();
+        bool inIntro = (g_cultCo.objIntro >= 0 && CountOf(g_cultCo.objIntro) > 0) ||
+            (g_cultCo.objIntroText >= 0 && CountOf(g_cultCo.objIntroText) > 0);
+        if (inIntro != g_cultCo.meInIntro)
+        {
+            g_cultCo.meInIntro = inIntro;
+            lastPresence = 0; // tell the other player right away
+            Log("cult: %s the opening cutscene\n", inIntro ? "in" : "out of");
+        }
         if (inRoom != g_cultCo.meInRoom)
         {
             g_cultCo.meInRoom = inRoom;
@@ -2637,6 +2659,35 @@ namespace
         bool menuSettled = atMenu && GetTickCount() - menuSince > 2000;
         // First time: wait for the host's save (it carries the cult to show as a guide), at most 20 s.
         bool firstTimeReady = g_saveReceived || (menuSince && GetTickCount() - menuSince > 20000);
+        // The host started a new game and is watching the opening cutscene: watch it too. At its end the game
+        // itself takes the guest to the cult-creation room, where both design the cult together.
+        if (g_cultCo.followIntro && atMenu && GetTickCount() - g_cultCo.followSince > 8000)
+            g_cultCo.followIntro = false; // back at the menu (cutscene aborted or never loaded)
+        if (!g_lead.editing && !g_cultCo.followIntro && menuSettled && g_link.Connected() && g_cultCo.peerInIntro &&
+            g_cultCo.scrRoomLoad >= 0 && g_cultCo.roomIntro >= 0)
+        {
+            RValue fa[2] = { gm::Real(g_lead.objMainMenu), gm::Real(0) };
+            RValue btn = gm::Call(g_api.instance_find, 2, fa);
+            if (btn.isNumber())
+            {
+                g_cultCo.followIntro = true;
+                g_cultCo.followSince = GetTickCount();
+                Crumb("scr_roomLoad(rm_intro) for the guest");
+                RunScriptAs((int32_t)btn.asNumber(), g_cultCo.scrRoomLoad, { gm::Real(g_cultCo.roomIntro) });
+                Log("cult: host started the opening cutscene, guest follows\n");
+                return;
+            }
+        }
+        if (g_cultCo.followIntro && inEditor && !g_lead.editing)
+        {
+            // The cutscene ended into the cult-creation room: it becomes the shared editor.
+            g_cultCo.followIntro = false;
+            g_lead.editing = true;
+            g_lead.sawEditor = false;
+            g_cultCo.collabEditor = true;
+            g_lead.hostCult.clear();
+            Log("cult: cutscene over, designing the cult together\n");
+        }
         // The host is designing a new cult: join in.
         bool collab = g_link.Connected() && g_cultCo.peerInRoom;
         if (!g_lead.editing && menuSettled && (f6 || collab || (g_lead.look.empty() && !g_lead.promptedOnce && firstTimeReady)))
@@ -2680,7 +2731,9 @@ namespace
         if (inEditor)
         {
             // Designing together and the host left the room (started the game or went back): back to the menu.
-            if (g_cultCo.collabEditor && g_lead.sawEditor && !g_cultCo.peerInRoom && g_cultCo.roomMenu >= 0)
+            // (A grace period: the host may still be in the cutscene, or between rooms.)
+            if (g_cultCo.collabEditor && g_lead.sawEditor && !g_cultCo.peerInRoom && !g_cultCo.peerInIntro &&
+                GetTickCount() - g_cultCo.peerActiveAt > 2500 && g_cultCo.roomMenu >= 0)
             {
                 CaptureLeaderLook();
                 RValue rm = gm::Real(g_cultCo.roomMenu);
