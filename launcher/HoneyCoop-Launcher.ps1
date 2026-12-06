@@ -18,6 +18,12 @@ trap {
 
 $Repo = 'podselxd/HoneyCoop'
 
+# Own taskbar identity: otherwise Windows groups the window under powershell.exe and shows its icon.
+try {
+    Add-Type -Namespace HC -Name Shell -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern int SetCurrentProcessExplicitAppUserModelID([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string id);'
+    [void][HC.Shell]::SetCurrentProcessExplicitAppUserModelID('podselxd.HoneyCoop.Launcher')
+} catch { }
+
 # Newer release on GitHub? Download its HoneyCoop.exe over this one and start it. Any failure (offline,
 # rate limit...) just continues with the installed version.
 function Update-Self {
@@ -33,6 +39,9 @@ function Update-Self {
         $splash = New-Object System.Windows.Forms.Form
         $splash.Text = 'HoneyCoop'; $splash.Size = New-Object System.Drawing.Size(360, 110)
         $splash.StartPosition = 'CenterScreen'; $splash.FormBorderStyle = 'FixedDialog'; $splash.ControlBox = $false
+        $splash.BackColor = [System.Drawing.Color]::FromArgb(28, 24, 34); $splash.ForeColor = [System.Drawing.Color]::FromArgb(240, 234, 245)
+        $ico = Join-Path (Split-Path -Parent $PSCommandPath) 'logo.ico'
+        if (Test-Path $ico) { $splash.Icon = New-Object System.Drawing.Icon($ico) }
         $lbl = New-Object System.Windows.Forms.Label
         $lbl.Text = "Actualizando HoneyCoop a la versión $latest..."; $lbl.AutoSize = $true; $lbl.Location = '20,25'
         $lbl.Font = New-Object System.Drawing.Font('Segoe UI', 10)
@@ -239,11 +248,6 @@ if ($Headless) {
 # ------------------------------------------------------------------ window
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
-# Own taskbar identity: otherwise Windows groups the window under powershell.exe and shows its icon.
-try {
-    Add-Type -Namespace HC -Name Shell -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern int SetCurrentProcessExplicitAppUserModelID([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string id);'
-    [void][HC.Shell]::SetCurrentProcessExplicitAppUserModelID('podselxd.HoneyCoop.Launcher')
-} catch { }
 $cBg     = [System.Drawing.Color]::FromArgb(28, 24, 34)
 $cPanel  = [System.Drawing.Color]::FromArgb(40, 34, 48)
 $cCard   = [System.Drawing.Color]::FromArgb(52, 44, 62)
