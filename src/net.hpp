@@ -191,7 +191,8 @@ namespace net
             {
                 m_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
                 int one = 1;
-                setsockopt(m_listen, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+                // Exclusive: a second copy of the game must not silently share (and steal) the port.
+                setsockopt(m_listen, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
                 sockaddr_in a{};
                 a.sin_family = AF_INET;
                 a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -216,10 +217,18 @@ namespace net
             char port[16];
             wsprintfA(port, "%u", m_port);
             if (getaddrinfo(m_hostIp.c_str(), port, &hints, &res) != 0 || !res)
+            {
+                if (m_failures++ % 15 == 0)
+                    m_log("[net] bad host address '%s\n", m_hostIp.c_str());
                 return INVALID_SOCKET;
+            }
             SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
             if (connect(s, res->ai_addr, (int)res->ai_addrlen) != 0)
             {
+                // Say why, now and then: 10060 = no answer (VPN/firewall), 10061 = refused (host game not open).
+                int err = WSAGetLastError();
+                if (m_failures++ % 15 == 0)
+                    m_log("[net] can't reach host %s:%u (error %d)\n", m_hostIp.c_str(), m_port, err);
                 closesocket(s);
                 s = INVALID_SOCKET;
             }
@@ -313,6 +322,7 @@ namespace net
         uint16_t m_port = 0;
         LogFn m_log = nullptr;
         SOCKET m_listen = INVALID_SOCKET;
+        unsigned m_failures = 0;
         volatile bool m_connected = false;
         CRITICAL_SECTION m_lock;
         std::deque<std::vector<uint8_t>> m_out;
