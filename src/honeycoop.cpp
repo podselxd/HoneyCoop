@@ -2429,7 +2429,8 @@ namespace
         bool meInIntro = false, peerInIntro = false; // the opening cutscene (rm_intro)
         bool followIntro = false;  // guest: watching the cutscene because the host started it
         DWORD followSince = 0, peerActiveAt = 0;
-        int objIntro = -1, objIntroText = -1, scrRoomLoad = -1, roomIntro = -1;
+        int objIntro = -1, objIntroText = -1, scrRoomLoad = -1, roomIntro = -1, objStartGame = -1;
+        bool startHeld = false;    // host: the start button is held back while the guest watches the cutscene
         std::unordered_map<std::string, Value> last;
         int objNpcPreview = -1, scrCultistCreate = -1, scrSetText = -1, roomMenu = -1;
         std::vector<std::pair<std::string, int>> boxes;
@@ -2581,6 +2582,7 @@ namespace
             g_cultCo.objIntroText = AssetIndex("cont_introText");
             g_cultCo.scrRoomLoad = AssetIndex("scr_roomLoad");
             g_cultCo.roomIntro = AssetIndex("rm_intro");
+            g_cultCo.objStartGame = AssetIndex("obj_startGame");
             for (auto& [global, obj] : kCultTextBoxes)
                 g_cultCo.boxes.emplace_back(global, AssetIndex(obj));
         }
@@ -2603,6 +2605,25 @@ namespace
             if (g_cfg.isHost && inRoom)
                 g_cultCo.needFull = true;
             Log("cult: %s the cult-creation room\n", inRoom ? "entered" : "left");
+        }
+        if (!g_link.Connected() || now - g_cultCo.peerActiveAt > 4000)
+            g_cultCo.peerInIntro = false; // gone, or silent: don't wait for it
+        // Host: the game can't be started while the guest is still watching the opening cutscene.
+        if (g_cfg.isHost && g_cultCo.objStartGame >= 0)
+        {
+            bool hold = inRoom && g_cultCo.peerInIntro;
+            static gm::TRoutine activate = gm::Find("instance_activate_object");
+            if (hold || (g_cultCo.startHeld && inRoom))
+            {
+                RValue a = gm::Real(g_cultCo.objStartGame);
+                if (hold)
+                    gm::Call(g_lead.instance_deactivate_object, 1, &a);
+                else if (activate)
+                    gm::Call(activate, 1, &a);
+            }
+            if (hold != g_cultCo.startHeld)
+                Log("cult: start button %s\n", hold ? "held until the guest finishes the cutscene" : "available");
+            g_cultCo.startHeld = hold;
         }
         if (!g_link.Connected())
         {
