@@ -2429,7 +2429,7 @@ namespace
         bool meInIntro = false, peerInIntro = false; // the opening cutscene (rm_intro)
         bool followIntro = false;  // guest: watching the cutscene because the host started it
         DWORD followSince = 0, peerActiveAt = 0;
-        int objIntro = -1, objIntroText = -1, scrRoomLoad = -1, roomIntro = -1, objStartGame = -1;
+        int objIntro = -1, objIntroText = -1, scrRoomLoad = -1, roomIntro = -1, objStartGame = -1, scrIntroCult = -1;
         bool startHeld = false;    // host: the start button is held back while the guest watches the cutscene
         std::unordered_map<std::string, Value> last;
         int objNpcPreview = -1, scrCultistCreate = -1, scrSetText = -1, roomMenu = -1;
@@ -2582,6 +2582,7 @@ namespace
             g_cultCo.objIntroText = AssetIndex("cont_introText");
             g_cultCo.scrRoomLoad = AssetIndex("scr_roomLoad");
             g_cultCo.roomIntro = AssetIndex("rm_intro");
+            g_cultCo.scrIntroCult = AssetIndex("scr_cultDefaults_introCult");
             g_cultCo.objStartGame = AssetIndex("obj_startGame");
             for (auto& [global, obj] : kCultTextBoxes)
                 g_cultCo.boxes.emplace_back(global, AssetIndex(obj));
@@ -2693,6 +2694,21 @@ namespace
             {
                 g_cultCo.followIntro = true;
                 g_cultCo.followSince = GetTickCount();
+                // What the menu's "Nueva partida" button does before the cutscene (obj_newGameButton Step).
+                auto num = [](double d) { Value v; v.valid = true; v.num = d; return v; };
+                Value tut = ReadGlobal("tutorialMode_active");
+                bool tutorial = tut.valid && !tut.isStr && tut.num != 0;
+                WriteGlobal("tutorialMode", num(tutorial ? 1 : 0));
+                WriteGlobal("tutorialCompleted", num(tutorial ? 0 : 1));
+                WriteGlobal("miniTutorial1Completed", num(tutorial ? 0 : 1));
+                WriteGlobal("miniTutorial2Completed", num(tutorial ? 0 : 1));
+                WriteGlobal("previousRoom", num(g_cultCo.roomMenu));
+                Value lang = ReadGlobal("yd_lang_idx");
+                if (lang.valid)
+                    WriteGlobal("save_file_language", lang);
+                Crumb("scr_cultDefaults_introCult for the guest");
+                Log("cult: guest preparing the cutscene\n");
+                RunScriptAs((int32_t)btn.asNumber(), g_cultCo.scrIntroCult, {});
                 Crumb("scr_roomLoad(rm_intro) for the guest");
                 RunScriptAs((int32_t)btn.asNumber(), g_cultCo.scrRoomLoad, { gm::Real(g_cultCo.roomIntro) });
                 Log("cult: host started the opening cutscene, guest follows\n");
@@ -2946,14 +2962,14 @@ namespace
             return;
         std::string dir = SaveDir();
         std::string target = dir + g_cfg.receiveSaveAs;
-        if (GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+        // One backup only: the guest's own slot as it was before the first transfer. Later transfers just
+        // overwrite the host's previous copy (a timestamped backup per connection piled up ~9 MB each).
+        std::string bak = target + ".backup";
+        if (GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesA(bak.c_str()) == INVALID_FILE_ATTRIBUTES)
         {
-            SYSTEMTIME t;
-            GetLocalTime(&t);
-            char bak[64];
-            snprintf(bak, sizeof(bak), ".backup-%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-            MoveFileA(target.c_str(), (target + bak).c_str());
-            Log("save: existing %s backed up as %s%s\n", target.c_str(), g_cfg.receiveSaveAs.c_str(), bak);
+            MoveFileA(target.c_str(), bak.c_str());
+            Log("save: existing %s backed up as %s\n", target.c_str(), bak.c_str());
         }
         std::ofstream f(target, std::ios::binary);
         f.write(reinterpret_cast<const char*>(data.data() + data.size() - n), n);
@@ -3444,6 +3460,8 @@ namespace
         g_dir = path;
         g_dir = g_dir.substr(0, g_dir.find_last_of("\\/") + 1) + "honeycoop\\";
         CreateDirectoryA(g_dir.c_str(), nullptr);
+        // Keep the previous run's log (e.g. the one that ends in a crash) as honeycoop-anterior.log.
+        MoveFileExA((g_dir + "honeycoop.log").c_str(), (g_dir + "honeycoop-anterior.log").c_str(), MOVEFILE_REPLACE_EXISTING);
         g_logFile = CreateFileA((g_dir + "honeycoop.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 

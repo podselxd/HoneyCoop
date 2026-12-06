@@ -71,6 +71,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
+    // The self-update leaves the previous exe as HoneyCoop.exe.old (a running exe can't be replaced, only
+    // renamed). Remove it; it may take a moment to be released by the old process.
+    {
+        std::wstring old = std::wstring(self) + L".old";
+        for (int i = 0; i < 20 && GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(old.c_str()); i++)
+            Sleep(250);
+    }
 
     FILE* f = _wfopen(self, L"rb");
     if (!f)
